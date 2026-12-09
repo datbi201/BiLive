@@ -11,10 +11,12 @@ pub enum ProviderKind {
     OpenAiByok,
     DeepLByok,
     OllamaLocal,
+    GoogleTranslateWeb,
 }
 
 impl ProviderKind {
     pub const ALL: &'static [ProviderKind] = &[
+        ProviderKind::GoogleTranslateWeb,
         ProviderKind::GeminiByok,
         ProviderKind::OpenAiByok,
         ProviderKind::DeepLByok,
@@ -23,15 +25,16 @@ impl ProviderKind {
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::GeminiByok => "BYOK: Gemini Flash",
-            Self::OpenAiByok => "BYOK: OpenAI / Compatible",
-            Self::DeepLByok => "BYOK: DeepL API",
+            Self::GeminiByok => "API Key: Gemini Flash",
+            Self::OpenAiByok => "API Key: OpenAI / Compatible",
+            Self::DeepLByok => "API Key: DeepL API",
             Self::OllamaLocal => "Local: Ollama (Offline)",
+            Self::GoogleTranslateWeb => "Web Tab: Google Translate",
         }
     }
 
     pub fn requires_api_key(&self) -> bool {
-        !matches!(self, Self::OllamaLocal)
+        !matches!(self, Self::OllamaLocal | Self::GoogleTranslateWeb)
     }
 }
 
@@ -68,6 +71,11 @@ impl ProviderProfile {
                 model: "qwen2.5:3b".to_string(),
                 endpoint: "http://127.0.0.1:11434".to_string(),
             },
+            ProviderKind::GoogleTranslateWeb => Self {
+                api_key: String::new(),
+                model: "translate.google.com".to_string(),
+                endpoint: "17890".to_string(),
+            },
         }
     }
 }
@@ -79,6 +87,7 @@ pub struct ProviderProfiles {
     pub openai: ProviderProfile,
     pub deepl: ProviderProfile,
     pub ollama: ProviderProfile,
+    pub google_web: ProviderProfile,
 }
 
 impl Default for ProviderProfiles {
@@ -88,6 +97,7 @@ impl Default for ProviderProfiles {
             openai: ProviderProfile::default_for(ProviderKind::OpenAiByok),
             deepl: ProviderProfile::default_for(ProviderKind::DeepLByok),
             ollama: ProviderProfile::default_for(ProviderKind::OllamaLocal),
+            google_web: ProviderProfile::default_for(ProviderKind::GoogleTranslateWeb),
         }
     }
 }
@@ -99,6 +109,7 @@ impl ProviderProfiles {
             ProviderKind::OpenAiByok => &self.openai,
             ProviderKind::DeepLByok => &self.deepl,
             ProviderKind::OllamaLocal => &self.ollama,
+            ProviderKind::GoogleTranslateWeb => &self.google_web,
         }
     }
 
@@ -108,6 +119,7 @@ impl ProviderProfiles {
             ProviderKind::OpenAiByok => &mut self.openai,
             ProviderKind::DeepLByok => &mut self.deepl,
             ProviderKind::OllamaLocal => &mut self.ollama,
+            ProviderKind::GoogleTranslateWeb => &mut self.google_web,
         }
     }
 }

@@ -3,10 +3,12 @@ pub mod hook;
 #[cfg(windows)]
 pub mod paste;
 #[cfg(windows)]
+pub mod tray;
+#[cfg(windows)]
 pub mod uia;
 
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -27,21 +29,70 @@ pub struct TargetInputContext {
 pub type TriggerWakeCallback = Arc<dyn Fn(&TargetInputContext) + Send + Sync>;
 
 #[cfg(not(windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeTrayAction {
+    OpenComposer,
+    OpenSettings,
+    ResetSize,
+    Quit,
+}
+
+#[cfg(windows)]
+pub use tray::NativeTrayAction;
+
+pub type TrayWakeFn = Arc<dyn Fn(NativeTrayAction) + Send + Sync>;
+
+#[cfg(not(windows))]
+pub struct TrayHandle;
+
+#[cfg(not(windows))]
+impl TrayHandle {
+    pub fn shutdown(&self) {}
+}
+
+#[cfg(windows)]
+pub use tray::TrayHandle;
+
+#[cfg(not(windows))]
+pub fn start_native_tray(
+    _enabled: Arc<AtomicBool>,
+    _on_action: TrayWakeFn,
+) -> (Receiver<NativeTrayAction>, Arc<TrayHandle>) {
+    let (_tx, rx) = mpsc::channel();
+    (rx, Arc::new(TrayHandle))
+}
+
+#[cfg(windows)]
+pub fn start_native_tray(
+    enabled: Arc<AtomicBool>,
+    on_action: TrayWakeFn,
+) -> (Receiver<NativeTrayAction>, Arc<TrayHandle>) {
+    tray::spawn_native_tray(enabled, on_action)
+}
+
+#[cfg(not(windows))]
 pub fn start_ctrl_shift_click_listener(
     _enabled: Arc<AtomicBool>,
-    _tx: Sender<TargetInputContext>,
+    _tx: mpsc::Sender<TargetInputContext>,
     _wake: TriggerWakeCallback,
 ) {
-    // Non-Windows stub for workspace compilation checks.
 }
 
 #[cfg(windows)]
 pub fn start_ctrl_shift_click_listener(
     enabled: Arc<AtomicBool>,
-    tx: Sender<TargetInputContext>,
+    tx: mpsc::Sender<TargetInputContext>,
     wake: TriggerWakeCallback,
 ) {
     hook::spawn_hook_thread(enabled, tx, wake);
+}
+
+#[cfg(not(windows))]
+pub fn shutdown_mouse_hook() {}
+
+#[cfg(windows)]
+pub fn shutdown_mouse_hook() {
+    hook::shutdown_mouse_hook();
 }
 
 #[cfg(not(windows))]

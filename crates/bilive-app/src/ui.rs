@@ -1,12 +1,17 @@
-use crate::tray::{cleanup_tray, TrayAction};
+use crate::tray::{NativeTrayAction, TrayHandle};
 use bilive_core::config::{detect_provider_from_key, AppConfig, ProviderKind};
 use bilive_core::engine::{TranslateRequest, TranslatorEngine};
 use bilive_core::formatter::format_bilingual;
 use bilive_core::providers::build_provider;
+use bilive_core::providers::google_web::GoogleWebBridge;
 use bilive_core::{OutputMode, TargetLanguage, Tone};
-use bilive_win32::{hide_window_win32, paste_into_target, wake_and_focus_window, TargetInputContext};
+use bilive_win32::{
+    centered_pos_on_cursor_monitor, hide_window_win32, paste_into_target, shutdown_mouse_hook,
+    wake_and_focus_window, TargetInputContext,
+};
 use eframe::egui;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -29,14 +34,18 @@ pub struct BiLiveApp {
     allow_quit: Arc<AtomicBool>,
     popup_size: Arc<Mutex<(f32, f32)>>,
     trigger_rx: Receiver<TargetInputContext>,
-    tray_rx: Option<Receiver<TrayAction>>,
+    tray_rx: Receiver<NativeTrayAction>,
+    tray_handle: Arc<TrayHandle>,
     result_rx: Receiver<TranslationResultMsg>,
     result_tx: Sender<TranslationResultMsg>,
     test_rx: Receiver<Result<String, String>>,
     test_tx: Sender<Result<String, String>>,
     models_rx: Receiver<ModelsResultMsg>,
     models_tx: Sender<ModelsResultMsg>,
+    bridge_status_rx: Receiver<(bool, bool)>,
+    bridge_status_tx: Sender<(bool, bool)>,
     runtime: tokio::runtime::Handle,
+    web_bridge: Arc<GoogleWebBridge>,
     engine: Arc<tokio::sync::Mutex<TranslatorEngine>>,
     bilive_hwnd: isize,
 
@@ -51,6 +60,8 @@ pub struct BiLiveApp {
     status_text: String,
     test_status: String,
     models_status: String,
+    bridge_connected: (bool, bool),
+    last_bridge_check: Instant,
     discovered_models: HashMap<ProviderKind, Vec<String>>,
     dirty_since: Option<Instant>,
     request_seq: u64,
@@ -67,8 +78,10 @@ impl BiLiveApp {
         allow_quit: Arc<AtomicBool>,
         popup_size: Arc<Mutex<(f32, f32)>>,
         trigger_rx: Receiver<TargetInputContext>,
-        tray_rx: Option<Receiver<TrayAction>>,
+        tray_rx: Receiver<NativeTrayAction>,
+        tray_handle: Arc<TrayHandle>,
         runtime: tokio::runtime::Handle,
+        web_bridge: Arc<GoogleWebBridge>,
         bilive_hwnd: isize,
         initial_visible: bool,
     ) -> Self {
@@ -76,6 +89,7 @@ impl BiLiveApp {
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let (test_tx, test_rx) = std::sync::mpsc::channel();
         let (models_tx, models_rx) = std::sync::mpsc::channel();
+        let (bridge_status_tx, bridge_status_rx) = std::sync::mpsc::channel();
         let show_settings = !config.has_valid_credentials();
 
         Self {
@@ -86,13 +100,17 @@ impl BiLiveApp {
             popup_size,
             trigger_rx,
             tray_rx,
+            tray_handle,
             result_rx,
             result_tx,
             test_rx,
             test_tx,
             models_rx,
             models_tx,
+            bridge_status_rx,
+            bridge_status_tx,
             runtime,
+            web_bridge,
             engine: Arc::new(tokio::sync::Mutex::new(TranslatorEngine::new())),
             bilive_hwnd,
             visible: initial_visible,
@@ -106,6 +124,8 @@ impl BiLiveApp {
             status_text: "Sẵn sàng (Ctrl+Shift+Click vào ô nhập liệu)".to_string(),
             test_status: String::new(),
             models_status: String::new(),
+            bridge_connected: (false, false),
+            last_bridge_check: Instant::now() - Duration::from_secs(10),
             discovered_models: HashMap::new(),
             dirty_since: None,
             request_seq: 0,
@@ -149,6 +169,18 @@ impl BiLiveApp {
         });
     }
 
+    fn refresh_bridge_status(&mut self, ctx: &egui::Context) {
+        self.last_bridge_check = Instant::now();
+        let bridge = self.web_bridge.clone();
+        let tx = self.bridge_status_tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let status = bridge.status_summary().await;
+            let _ = tx.send(status);
+            repaint_ctx.request_repaint();
+        });
+    }
+
     fn trigger_translation(&mut self, ctx: &egui::Context) {
         let input = self.vi_text.clone();
         if input.trim().is_empty() {
@@ -158,7 +190,7 @@ impl BiLiveApp {
         }
         self.request_seq += 1;
         let seq = self.request_seq;
-        let provider = build_provider(&self.config);
+        let provider = build_provider(&self.config, &self.web_bridge);
         let provider_sig = self.config.active_signature();
         let engine = self.engine.clone();
         let tx = self.result_tx.clone();
@@ -188,7 +220,7 @@ impl BiLiveApp {
     }
 
     fn trigger_connection_test(&mut self, ctx: &egui::Context) {
-        let provider = build_provider(&self.config);
+        let provider = build_provider(&self.config, &self.web_bridge);
         let tx = self.test_tx.clone();
         let lang = self.config.target_lang;
         let tone = self.config.tone;
@@ -215,7 +247,7 @@ impl BiLiveApp {
 
     fn trigger_fetch_models(&mut self, ctx: &egui::Context) {
         let kind = self.config.active_provider;
-        let provider = build_provider(&self.config);
+        let provider = build_provider(&self.config, &self.web_bridge);
         let tx = self.models_tx.clone();
         let repaint_ctx = ctx.clone();
 
@@ -282,17 +314,17 @@ impl eframe::App for BiLiveApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.config.enabled = self.enabled_flag.load(Ordering::Relaxed);
         let _ = self.config.save();
-        cleanup_tray();
+        shutdown_mouse_hook();
+        self.tray_handle.shutdown();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Keep config.enabled synchronized with background tray toggle
         self.config.enabled = self.enabled_flag.load(Ordering::Relaxed);
 
-        // 0. Check quit flag from tray or window close button (X)
         if self.allow_quit.load(Ordering::SeqCst) {
             let _ = self.config.save();
-            cleanup_tray();
+            shutdown_mouse_hook();
+            self.tray_handle.shutdown();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -302,25 +334,34 @@ impl eframe::App for BiLiveApp {
             self.hide_window(ctx);
         }
 
-        // 1. Handle System Tray menu / left-click actions
+        // 1. Handle System Tray actions
         let mut pending_actions = Vec::new();
-        if let Some(rx) = &self.tray_rx {
-            while let Ok(action) = rx.try_recv() {
-                pending_actions.push(action);
-            }
+        while let Ok(action) = self.tray_rx.try_recv() {
+            pending_actions.push(action);
         }
         for action in pending_actions {
+            let pos = if !self.visible {
+                let (w, h) = match action {
+                    NativeTrayAction::ResetSize => (480.0, 360.0),
+                    _ => (self.config.popup_width, self.config.popup_height),
+                };
+                let (_px, _py, lx, ly) = centered_pos_on_cursor_monitor(w, h);
+                Some((lx, ly))
+            } else {
+                None
+            };
             match action {
-                TrayAction::OpenComposer(pos) => {
+                NativeTrayAction::OpenComposer => {
                     self.show_settings = false;
                     self.focus_vi_next_frame = true;
                     self.show_window(ctx, pos, None);
                 }
-                TrayAction::OpenSettings(pos) => {
+                NativeTrayAction::OpenSettings => {
                     self.show_settings = true;
                     self.show_window(ctx, pos, None);
+                    self.refresh_bridge_status(ctx);
                 }
-                TrayAction::ResetSize(pos) => {
+                NativeTrayAction::ResetSize => {
                     self.config.popup_width = 480.0;
                     self.config.popup_height = 360.0;
                     if let Ok(mut g) = self.popup_size.lock() {
@@ -332,10 +373,11 @@ impl eframe::App for BiLiveApp {
                     let _ = self.config.save();
                     self.show_window(ctx, pos, None);
                 }
-                TrayAction::Quit => {
+                NativeTrayAction::Quit => {
                     self.allow_quit.store(true, Ordering::SeqCst);
                     let _ = self.config.save();
-                    cleanup_tray();
+                    shutdown_mouse_hook();
+                    self.tray_handle.shutdown();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
                 }
@@ -355,7 +397,7 @@ impl eframe::App for BiLiveApp {
             self.show_window(ctx, Some((log_x, log_y)), Some((phys_x, phys_y)));
         }
 
-        // 3. Receive async translation, connection test, and model discovery results
+        // 3. Receive async translation, connection test, model discovery & bridge status
         while let Ok(msg) = self.result_rx.try_recv() {
             if msg.seq == self.request_seq && !self.manual_override {
                 match msg.result {
@@ -378,7 +420,9 @@ impl eframe::App for BiLiveApp {
             match msg.result {
                 Ok(models) => {
                     let count = models.len();
-                    if msg.kind != ProviderKind::DeepLByok {
+                    if msg.kind != ProviderKind::DeepLByok
+                        && msg.kind != ProviderKind::GoogleTranslateWeb
+                    {
                         let profile = self.config.profiles.get_mut(msg.kind);
                         if (profile.model.trim().is_empty()
                             || !models.iter().any(|m| m == &profile.model))
@@ -398,6 +442,17 @@ impl eframe::App for BiLiveApp {
                     self.models_status = format!("Lỗi kiểm tra model: {err}");
                 }
             }
+        }
+        while let Ok(status) = self.bridge_status_rx.try_recv() {
+            self.bridge_connected = status;
+        }
+
+        if self.visible
+            && self.show_settings
+            && self.config.active_provider == ProviderKind::GoogleTranslateWeb
+            && self.last_bridge_check.elapsed() >= Duration::from_secs(2)
+        {
+            self.refresh_bridge_status(ctx);
         }
 
         // 4. Debounce timer check
@@ -456,6 +511,9 @@ impl eframe::App for BiLiveApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Cài đặt").clicked() {
                         self.show_settings = !self.show_settings;
+                        if self.show_settings {
+                            self.refresh_bridge_status(ctx);
+                        }
                     }
                     ui.label(self.config.active_provider.label());
                 });
@@ -577,8 +635,6 @@ impl eframe::App for BiLiveApp {
             });
         });
 
-        // Work around eframe 0.29 forcing window.set_visible(true) after frame 0:
-        // render frame 0 offscreen, then hide cleanly on frame 1 if started in tray mode.
         if self.hide_after_first_frame {
             if self.frame_count == 0 {
                 self.frame_count = 1;
@@ -593,11 +649,11 @@ impl eframe::App for BiLiveApp {
 
 impl BiLiveApp {
     fn render_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        ui.heading("Cài đặt lõi dịch (BYOK / Local)");
+        ui.heading("Cài đặt động cơ dịch");
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
-            ui.label("Nhà cung cấp API:");
+            ui.label("Chế độ dịch:");
             egui::ComboBox::from_id_salt("provider_kind")
                 .selected_text(self.config.active_provider.label())
                 .show_ui(ui, |ui| {
@@ -608,63 +664,113 @@ impl BiLiveApp {
                         {
                             self.test_status.clear();
                             self.models_status.clear();
+                            if kind == ProviderKind::GoogleTranslateWeb {
+                                self.refresh_bridge_status(ctx);
+                            }
                         }
                     }
                 });
         });
 
         let active_kind = self.config.active_provider;
-        if active_kind.requires_api_key() {
-            ui.horizontal(|ui| {
-                ui.label("API Key:");
-                let key_ref = &mut self.config.active_profile_mut().api_key;
-                ui.add(egui::TextEdit::singleline(key_ref).password(true));
-            });
-        }
 
-        if active_kind != ProviderKind::DeepLByok {
-            let fetched_list = self.discovered_models.get(&active_kind).cloned();
-            ui.horizontal(|ui| {
-                ui.label("Model:");
-                let model_ref = &mut self.config.active_profile_mut().model;
-                ui.text_edit_singleline(model_ref);
-                if let Some(models) = fetched_list {
-                    egui::ComboBox::from_id_salt("discovered_models_combo")
-                        .selected_text("Chọn model khả dụng")
-                        .show_ui(ui, |ui| {
-                            for m in &models {
-                                ui.selectable_value(model_ref, m.clone(), m);
-                            }
-                        });
+        if active_kind == ProviderKind::GoogleTranslateWeb {
+            let (ext_ok, tab_ok) = self.bridge_connected;
+            ui.add_space(4.0);
+            ui.group(|ui| {
+                ui.label(format!(
+                    "1. Extension Chrome/Edge: {}",
+                    if ext_ok {
+                        "Đã kết nối ✓"
+                    } else {
+                        "Chưa kết nối"
+                    }
+                ));
+                ui.label(format!(
+                    "2. Tab translate.google.com: {}",
+                    if tab_ok {
+                        "Đang mở ✓"
+                    } else {
+                        "Chưa thấy tab mở"
+                    }
+                ));
+                ui.small("Hướng dẫn: Mở chrome://extensions (hoặc edge://extensions) → bật Developer mode → Load unpacked thư mục 'chrome_extension' cạnh BiLive.exe → mở 1 tab Google Translate.");
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Mở tab Google Translate").clicked() {
+                    let _ = std::process::Command::new("cmd")
+                        .args([
+                            "/C",
+                            "start",
+                            "",
+                            "https://translate.google.com/?sl=vi&tl=en&op=translate",
+                        ])
+                        .spawn();
+                }
+                if ui.button("Mở thư mục chrome_extension").clicked() {
+                    if let Some(dir) = find_extension_dir() {
+                        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                    }
+                }
+                if ui.button("Làm mới trạng thái").clicked() {
+                    self.refresh_bridge_status(ctx);
                 }
             });
-        }
+        } else {
+            if active_kind.requires_api_key() {
+                ui.horizontal(|ui| {
+                    ui.label("API Key:");
+                    let key_ref = &mut self.config.active_profile_mut().api_key;
+                    ui.add(egui::TextEdit::singleline(key_ref).password(true));
+                });
+            }
 
-        ui.horizontal(|ui| {
-            ui.label("Endpoint:");
-            ui.text_edit_singleline(&mut self.config.active_profile_mut().endpoint);
-        });
+            if active_kind != ProviderKind::DeepLByok {
+                let fetched_list = self.discovered_models.get(&active_kind).cloned();
+                ui.horizontal(|ui| {
+                    ui.label("Model:");
+                    let model_ref = &mut self.config.active_profile_mut().model;
+                    ui.text_edit_singleline(model_ref);
+                    if let Some(models) = fetched_list {
+                        egui::ComboBox::from_id_salt("discovered_models_combo")
+                            .selected_text("Chọn model khả dụng")
+                            .show_ui(ui, |ui| {
+                                for m in &models {
+                                    ui.selectable_value(model_ref, m.clone(), m);
+                                }
+                            });
+                    }
+                });
+            }
 
-        if active_kind == ProviderKind::DeepLByok {
             ui.horizontal(|ui| {
-                ui.label("DeepL EN:");
-                egui::ComboBox::from_id_salt("deepl_en_variant")
-                    .selected_text(&self.config.deepl_english_variant)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.config.deepl_english_variant,
-                            "EN-US".to_string(),
-                            "EN-US (American)",
-                        );
-                        ui.selectable_value(
-                            &mut self.config.deepl_english_variant,
-                            "EN-GB".to_string(),
-                            "EN-GB (British)",
-                        );
-                    });
+                ui.label("Endpoint:");
+                ui.text_edit_singleline(&mut self.config.active_profile_mut().endpoint);
             });
+
+            if active_kind == ProviderKind::DeepLByok {
+                ui.horizontal(|ui| {
+                    ui.label("DeepL EN:");
+                    egui::ComboBox::from_id_salt("deepl_en_variant")
+                        .selected_text(&self.config.deepl_english_variant)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.config.deepl_english_variant,
+                                "EN-US".to_string(),
+                                "EN-US (American)",
+                            );
+                            ui.selectable_value(
+                                &mut self.config.deepl_english_variant,
+                                "EN-GB".to_string(),
+                                "EN-GB (British)",
+                            );
+                        });
+                });
+            }
         }
 
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Debounce (ms):");
             ui.add(egui::Slider::new(&mut self.config.debounce_ms, 200..=800));
@@ -672,7 +778,9 @@ impl BiLiveApp {
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Kiểm tra model khả dụng").clicked() {
+            if active_kind != ProviderKind::GoogleTranslateWeb
+                && ui.button("Kiểm tra model khả dụng").clicked()
+            {
                 self.trigger_fetch_models(ctx);
             }
             if active_kind.requires_api_key()
@@ -702,6 +810,22 @@ impl BiLiveApp {
             ui.small(&self.test_status);
         }
     }
+}
+
+fn find_extension_dir() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("chrome_extension");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    let cwd_candidate = PathBuf::from("extension");
+    if cwd_candidate.exists() {
+        return Some(cwd_candidate);
+    }
+    None
 }
 
 fn install_multilingual_fonts(ctx: &egui::Context) {

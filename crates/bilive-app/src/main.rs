@@ -4,11 +4,16 @@ mod tray;
 mod ui;
 
 use bilive_core::config::AppConfig;
-use bilive_win32::{wake_and_focus_window, TriggerWakeCallback};
+use bilive_core::providers::google_web::GoogleWebBridge;
+use bilive_win32::{
+    centered_pos_on_cursor_monitor, wake_and_focus_window, wake_for_close_offscreen,
+    TriggerWakeCallback,
+};
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tray::{start_native_tray, NativeTrayAction};
 use ui::{compute_popup_position_from_metrics, BiLiveApp};
 
 fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
@@ -37,6 +42,16 @@ fn main() -> eframe::Result<()> {
         .expect("Khởi tạo Tokio runtime thất bại");
     let handle = rt.handle().clone();
 
+    let web_bridge = GoogleWebBridge::new();
+    let bridge_port = config
+        .profiles
+        .google_web
+        .endpoint
+        .trim()
+        .parse::<u16>()
+        .unwrap_or(17890);
+    web_bridge.ensure_started(&handle, bridge_port);
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("BiLive — Soạn thảo Song ngữ")
         .with_inner_size([config.popup_width, config.popup_height])
@@ -48,7 +63,6 @@ fn main() -> eframe::Result<()> {
         .with_visible(initial_visible);
 
     if !initial_visible {
-        // Place offscreen during frame 0 because eframe 0.29 forces set_visible(true) on first frame.
         viewport = viewport.with_position([-32000.0, -32000.0]);
     }
 
@@ -67,10 +81,7 @@ fn main() -> eframe::Result<()> {
             let wake_ctx = egui_ctx.clone();
             let wake_size = popup_size.clone();
             let wake_on_trigger: TriggerWakeCallback = Arc::new(move |target| {
-                let (w, h) = wake_size
-                    .lock()
-                    .map(|g| *g)
-                    .unwrap_or((480.0, 360.0));
+                let (w, h) = wake_size.lock().map(|g| *g).unwrap_or((480.0, 360.0));
                 let (phys_x, phys_y, _, _) = compute_popup_position_from_metrics(target, w, h);
                 wake_and_focus_window(bilive_hwnd, Some((phys_x, phys_y)));
                 wake_ctx.request_repaint();
@@ -82,16 +93,32 @@ fn main() -> eframe::Result<()> {
                 wake_on_trigger,
             );
 
-            let tray_rx = tray::init_tray(
-                config.enabled,
+            let tray_ctx = egui_ctx;
+            let tray_vis = visible_flag.clone();
+            let tray_size = popup_size.clone();
+            let tray_quit = allow_quit.clone();
+            let (tray_rx, tray_handle) = start_native_tray(
                 enabled_flag.clone(),
-                visible_flag.clone(),
-                allow_quit.clone(),
-                popup_size.clone(),
-                bilive_hwnd,
-                egui_ctx,
-            )
-            .ok();
+                Arc::new(move |action| match action {
+                    NativeTrayAction::OpenComposer
+                    | NativeTrayAction::OpenSettings
+                    | NativeTrayAction::ResetSize => {
+                        if !tray_vis.load(Ordering::Relaxed) {
+                            let (w, h) = tray_size.lock().map(|g| *g).unwrap_or((480.0, 360.0));
+                            let (px, py, _, _) = centered_pos_on_cursor_monitor(w, h);
+                            wake_and_focus_window(bilive_hwnd, Some((px, py)));
+                        } else {
+                            wake_and_focus_window(bilive_hwnd, None);
+                        }
+                        tray_ctx.request_repaint();
+                    }
+                    NativeTrayAction::Quit => {
+                        tray_quit.store(true, Ordering::SeqCst);
+                        wake_for_close_offscreen(bilive_hwnd);
+                        tray_ctx.request_repaint();
+                    }
+                }),
+            );
 
             Ok(Box::new(BiLiveApp::new(
                 cc,
@@ -102,7 +129,9 @@ fn main() -> eframe::Result<()> {
                 popup_size,
                 trigger_rx,
                 tray_rx,
+                tray_handle,
                 handle,
+                web_bridge,
                 bilive_hwnd,
                 initial_visible,
             )))

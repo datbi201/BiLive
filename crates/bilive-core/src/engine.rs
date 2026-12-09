@@ -33,6 +33,9 @@ pub struct EngineOutput {
 #[async_trait]
 pub trait TranslationProvider: Send + Sync {
     fn name(&self) -> &str;
+    fn max_concurrency(&self) -> usize {
+        4
+    }
     async fn translate(&self, req: &TranslateRequest) -> Result<String>;
     async fn list_models(&self) -> Result<Vec<String>> {
         Ok(Vec::new())
@@ -210,7 +213,8 @@ impl TranslatorEngine {
         }
 
         if !missing_keys.is_empty() {
-            let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSLATIONS));
+            let limit = provider.max_concurrency().clamp(1, MAX_CONCURRENT_TRANSLATIONS);
+            let semaphore = Arc::new(Semaphore::new(limit));
             let mut join_set: JoinSet<Result<(CacheKey, String)>> = JoinSet::new();
 
             for key in missing_keys {
