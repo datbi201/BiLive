@@ -1,16 +1,21 @@
 use std::ffi::c_void;
 use std::ptr::copy_nonoverlapping;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT, VK_V,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_SHOW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, HWND_BOTTOM, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE,
+};
 
 const CF_UNICODETEXT: u32 = 13;
 
@@ -140,14 +145,80 @@ unsafe fn send_ctrl_v() {
     let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
 }
 
-pub fn show_and_focus_hwnd(hwnd: isize) {
+/// Restores a hidden or minimized HWND, positions it if requested, and brings it to foreground
+/// using `AttachThreadInput` so Windows 11 permits focus handoff from background/worker threads.
+pub fn wake_and_focus_window(hwnd: isize, pos_phys: Option<(i32, i32)>) {
     if hwnd == 0 {
         return;
     }
     unsafe {
         let h = HWND(hwnd as *mut c_void);
-        let _ = ShowWindow(h, SW_SHOW);
+        let fg_hwnd = GetForegroundWindow();
+        let fg_tid = if !fg_hwnd.0.is_null() {
+            GetWindowThreadProcessId(fg_hwnd, None)
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+
+        let show_cmd = if IsIconic(h).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindow(h, show_cmd);
+
+        if let Some((px, py)) = pos_phys {
+            let _ = SetWindowPos(h, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
+        } else {
+            let _ = SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+        }
+        let _ = BringWindowToTop(h);
         let _ = SetForegroundWindow(h);
+
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+}
+
+pub fn hide_window_win32(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as *mut c_void), SW_HIDE);
+    }
+}
+
+/// Moves a hidden window offscreen and shows it without activation so `winit`/`eframe`
+/// processes `WM_CLOSE` and `RedrawRequested` cleanly on exit without visible flicker.
+pub fn wake_for_close_offscreen(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let h = HWND(hwnd as *mut c_void);
+        let _ = SetWindowPos(
+            h,
+            HWND_BOTTOM,
+            -32000,
+            -32000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
     }
 }
 

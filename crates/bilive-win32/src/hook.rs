@@ -1,5 +1,5 @@
 use crate::uia::inspect_input_at_point;
-use crate::{TargetInputContext, WakeCallback};
+use crate::{TargetInputContext, TriggerWakeCallback};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
@@ -37,7 +37,7 @@ unsafe extern "system" fn low_level_mouse_proc(code: i32, wparam: WPARAM, lparam
 pub fn spawn_hook_thread(
     enabled: Arc<AtomicBool>,
     out_tx: Sender<TargetInputContext>,
-    wake: WakeCallback,
+    wake: TriggerWakeCallback,
 ) {
     let (click_tx, click_rx) = std::sync::mpsc::channel::<(i32, i32)>();
 
@@ -45,8 +45,9 @@ pub fn spawn_hook_thread(
     std::thread::spawn(move || {
         while let Ok((x, y)) = click_rx.recv() {
             if let Some(ctx) = inspect_input_at_point(x, y) {
+                let ctx_copy = ctx.clone();
                 if out_tx.send(ctx).is_ok() {
-                    wake();
+                    wake(&ctx_copy);
                 }
             }
         }

@@ -1,15 +1,15 @@
-use crate::tray::{TrayAction, TrayController};
+use crate::tray::{cleanup_tray, TrayAction};
 use bilive_core::config::{detect_provider_from_key, AppConfig, ProviderKind};
 use bilive_core::engine::{TranslateRequest, TranslatorEngine};
 use bilive_core::formatter::format_bilingual;
 use bilive_core::providers::build_provider;
 use bilive_core::{OutputMode, TargetLanguage, Tone};
-use bilive_win32::{paste_into_target, show_and_focus_hwnd, TargetInputContext, WakeCallback};
+use bilive_win32::{hide_window_win32, paste_into_target, wake_and_focus_window, TargetInputContext};
 use eframe::egui;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct TranslationResultMsg {
@@ -25,7 +25,11 @@ pub struct ModelsResultMsg {
 pub struct BiLiveApp {
     config: AppConfig,
     enabled_flag: Arc<AtomicBool>,
+    visible_flag: Arc<AtomicBool>,
+    allow_quit: Arc<AtomicBool>,
+    popup_size: Arc<Mutex<(f32, f32)>>,
     trigger_rx: Receiver<TargetInputContext>,
+    tray_rx: Option<Receiver<TrayAction>>,
     result_rx: Receiver<TranslationResultMsg>,
     result_tx: Sender<TranslationResultMsg>,
     test_rx: Receiver<Result<String, String>>,
@@ -34,11 +38,11 @@ pub struct BiLiveApp {
     models_tx: Sender<ModelsResultMsg>,
     runtime: tokio::runtime::Handle,
     engine: Arc<tokio::sync::Mutex<TranslatorEngine>>,
-    tray: Option<TrayController>,
     bilive_hwnd: isize,
 
     visible: bool,
-    allow_quit: bool,
+    hide_after_first_frame: bool,
+    frame_count: u8,
     show_settings: bool,
     focus_vi_next_frame: bool,
     target_ctx: Option<TargetInputContext>,
@@ -59,14 +63,16 @@ impl BiLiveApp {
         cc: &eframe::CreationContext<'_>,
         config: AppConfig,
         enabled_flag: Arc<AtomicBool>,
+        visible_flag: Arc<AtomicBool>,
+        allow_quit: Arc<AtomicBool>,
+        popup_size: Arc<Mutex<(f32, f32)>>,
         trigger_rx: Receiver<TargetInputContext>,
+        tray_rx: Option<Receiver<TrayAction>>,
         runtime: tokio::runtime::Handle,
-        wake: WakeCallback,
         bilive_hwnd: isize,
         initial_visible: bool,
     ) -> Self {
         install_multilingual_fonts(&cc.egui_ctx);
-        let tray = TrayController::new(config.enabled, wake).ok();
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let (test_tx, test_rx) = std::sync::mpsc::channel();
         let (models_tx, models_rx) = std::sync::mpsc::channel();
@@ -75,7 +81,11 @@ impl BiLiveApp {
         Self {
             config,
             enabled_flag,
+            visible_flag,
+            allow_quit,
+            popup_size,
             trigger_rx,
+            tray_rx,
             result_rx,
             result_tx,
             test_rx,
@@ -84,10 +94,10 @@ impl BiLiveApp {
             models_tx,
             runtime,
             engine: Arc::new(tokio::sync::Mutex::new(TranslatorEngine::new())),
-            tray,
             bilive_hwnd,
             visible: initial_visible,
-            allow_quit: false,
+            hide_after_first_frame: !initial_visible,
+            frame_count: 0,
             show_settings,
             focus_vi_next_frame: false,
             target_ctx: None,
@@ -103,16 +113,28 @@ impl BiLiveApp {
         }
     }
 
-    fn show_window(&mut self, ctx: &egui::Context) {
+    fn show_window(
+        &mut self,
+        ctx: &egui::Context,
+        logical_pos: Option<(f32, f32)>,
+        phys_pos: Option<(i32, i32)>,
+    ) {
         self.visible = true;
+        self.hide_after_first_frame = false;
+        self.visible_flag.store(true, Ordering::Relaxed);
+        if let Some((lx, ly)) = logical_pos {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(lx, ly)));
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        show_and_focus_hwnd(self.bilive_hwnd);
+        wake_and_focus_window(self.bilive_hwnd, phys_pos);
     }
 
     fn hide_window(&mut self, ctx: &egui::Context) {
         self.visible = false;
+        self.visible_flag.store(false, Ordering::Relaxed);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        hide_window_win32(self.bilive_hwnd);
     }
 
     fn clear_draft(&mut self) {
@@ -221,21 +243,14 @@ impl BiLiveApp {
                     profile.endpoint = ep;
                 }
                 self.test_status.clear();
-                self.models_status = format!("Đã nhận diện {} — đang tải danh sách model...", det.label);
+                self.models_status =
+                    format!("Đã nhận diện {} — đang tải danh sách model...", det.label);
                 self.trigger_fetch_models(ctx);
             }
             None => {
                 self.models_status = "Chưa nhận diện được định dạng key tự động. Chọn nhà cung cấp bên trên rồi bấm 'Kiểm tra model khả dụng'.".to_string();
             }
         }
-    }
-
-    fn compute_popup_position(&self, target: &TargetInputContext) -> egui::Pos2 {
-        compute_popup_position_from_metrics(
-            target,
-            self.config.popup_width,
-            self.config.popup_height,
-        )
     }
 
     fn export_and_paste(&mut self, ctx: &egui::Context) {
@@ -256,7 +271,7 @@ impl BiLiveApp {
                 self.status_text = "Đã xuất song ngữ ✓".to_string();
             }
             Err(e) => {
-                self.show_window(ctx);
+                self.show_window(ctx, None, None);
                 self.status_text = format!("Lỗi dán (giữ nguyên nháp): {e}");
             }
         }
@@ -264,53 +279,80 @@ impl BiLiveApp {
 }
 
 impl eframe::App for BiLiveApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.config.enabled = self.enabled_flag.load(Ordering::Relaxed);
+        let _ = self.config.save();
+        cleanup_tray();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 0. Intercept window close button (X) to hide to Tray instead of terminating
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit {
+        // Keep config.enabled synchronized with background tray toggle
+        self.config.enabled = self.enabled_flag.load(Ordering::Relaxed);
+
+        // 0. Check quit flag from tray or window close button (X)
+        if self.allow_quit.load(Ordering::SeqCst) {
+            let _ = self.config.save();
+            cleanup_tray();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_window(ctx);
         }
 
-        // 1. Handle System Tray right-click menu events
-        while let Some(action) = self.tray.as_ref().and_then(|t| t.poll_action()) {
+        // 1. Handle System Tray menu / left-click actions
+        let mut pending_actions = Vec::new();
+        if let Some(rx) = &self.tray_rx {
+            while let Ok(action) = rx.try_recv() {
+                pending_actions.push(action);
+            }
+        }
+        for action in pending_actions {
             match action {
-                TrayAction::ToggleEnabled => {
-                    self.config.enabled = !self.config.enabled;
-                    self.enabled_flag
-                        .store(self.config.enabled, Ordering::Relaxed);
-                    if let Some(t) = &self.tray {
-                        t.set_enabled(self.config.enabled);
-                    }
-                    let _ = self.config.save();
+                TrayAction::OpenComposer(pos) => {
+                    self.show_settings = false;
+                    self.focus_vi_next_frame = true;
+                    self.show_window(ctx, pos, None);
                 }
-                TrayAction::OpenSettings => {
+                TrayAction::OpenSettings(pos) => {
                     self.show_settings = true;
-                    self.show_window(ctx);
+                    self.show_window(ctx, pos, None);
                 }
-                TrayAction::ResetSize => {
+                TrayAction::ResetSize(pos) => {
                     self.config.popup_width = 480.0;
                     self.config.popup_height = 360.0;
+                    if let Ok(mut g) = self.popup_size.lock() {
+                        *g = (480.0, 360.0);
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                         480.0, 360.0,
                     )));
                     let _ = self.config.save();
+                    self.show_window(ctx, pos, None);
                 }
                 TrayAction::Quit => {
+                    self.allow_quit.store(true, Ordering::SeqCst);
                     let _ = self.config.save();
-                    self.allow_quit = true;
+                    cleanup_tray();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
                 }
             }
         }
 
         // 2. Handle Ctrl+Shift+Click trigger on verified input fields
         while let Ok(target) = self.trigger_rx.try_recv() {
-            let pos = self.compute_popup_position(&target);
+            let (phys_x, phys_y, log_x, log_y) = compute_popup_position_from_metrics(
+                &target,
+                self.config.popup_width,
+                self.config.popup_height,
+            );
             self.target_ctx = Some(target);
             self.show_settings = false;
             self.focus_vi_next_frame = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-            self.show_window(ctx);
+            self.show_window(ctx, Some((log_x, log_y)), Some((phys_x, phys_y)));
         }
 
         // 3. Receive async translation, connection test, and model discovery results
@@ -380,6 +422,9 @@ impl eframe::App for BiLiveApp {
             {
                 self.config.popup_width = rect.width().max(340.0);
                 self.config.popup_height = rect.height().max(260.0);
+                if let Ok(mut g) = self.popup_size.lock() {
+                    *g = (self.config.popup_width, self.config.popup_height);
+                }
             }
         }
 
@@ -531,6 +576,18 @@ impl eframe::App for BiLiveApp {
                 });
             });
         });
+
+        // Work around eframe 0.29 forcing window.set_visible(true) after frame 0:
+        // render frame 0 offscreen, then hide cleanly on frame 1 if started in tray mode.
+        if self.hide_after_first_frame {
+            if self.frame_count == 0 {
+                self.frame_count = 1;
+                ctx.request_repaint();
+            } else {
+                self.hide_after_first_frame = false;
+                self.hide_window(ctx);
+            }
+        }
     }
 }
 
@@ -685,11 +742,13 @@ fn install_multilingual_fonts(ctx: &egui::Context) {
     }
 }
 
-fn compute_popup_position_from_metrics(
+/// Returns `(phys_x, phys_y, logical_x, logical_y)` for positioning the popup cleanly
+/// above (or below if near top edge) the target input box, clamped within monitor work area.
+pub fn compute_popup_position_from_metrics(
     target: &TargetInputContext,
     popup_w: f32,
     popup_h: f32,
-) -> egui::Pos2 {
+) -> (i32, i32, f32, f32) {
     let scale = (target.monitor_dpi.max(96) as f32) / 96.0;
     let work_l = target.work_left as f32 / scale;
     let work_t = target.work_top as f32 / scale;
@@ -709,10 +768,12 @@ fn compute_popup_position_from_metrics(
 
     let max_x = (work_r - popup_w - margin).max(work_l + margin);
     let max_y = (work_b - popup_h - margin).max(work_t + margin);
-    let pos_x = anchor_l.clamp(work_l + margin, max_x);
-    let clamped_y = pos_y.clamp(work_t + margin, max_y);
+    let log_x = anchor_l.clamp(work_l + margin, max_x);
+    let log_y = pos_y.clamp(work_t + margin, max_y);
 
-    egui::pos2(pos_x, clamped_y)
+    let phys_x = (log_x * scale).round() as i32;
+    let phys_y = (log_y * scale).round() as i32;
+    (phys_x, phys_y, log_x, log_y)
 }
 
 #[cfg(test)]
@@ -734,9 +795,11 @@ mod tests {
             monitor_dpi: 144, // 150% scaling -> logical 1920x1080
             control_name: "Subject".to_string(),
         };
-        let pos = compute_popup_position_from_metrics(&target, 480.0, 360.0);
-        assert!((pos.x - 200.0).abs() < 0.01);
-        assert!((pos.y - 130.0).abs() < 0.01);
+        let (px, py, lx, ly) = compute_popup_position_from_metrics(&target, 480.0, 360.0);
+        assert!((lx - 200.0).abs() < 0.01);
+        assert!((ly - 130.0).abs() < 0.01);
+        assert_eq!(px, 300);
+        assert_eq!(py, 195);
     }
 
     #[test]
@@ -754,8 +817,10 @@ mod tests {
             monitor_dpi: 96,
             control_name: "Chat".to_string(),
         };
-        let pos = compute_popup_position_from_metrics(&target, 480.0, 360.0);
-        assert!((pos.x - (-488.0)).abs() < 0.01);
-        assert!((pos.y - 426.0).abs() < 0.01);
+        let (px, py, lx, ly) = compute_popup_position_from_metrics(&target, 480.0, 360.0);
+        assert!((lx - (-488.0)).abs() < 0.01);
+        assert!((ly - 426.0).abs() < 0.01);
+        assert_eq!(px, -488);
+        assert_eq!(py, 426);
     }
 }
