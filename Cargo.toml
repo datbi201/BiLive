@@ -1,0 +1,13 @@
+[workspace]
+members = [
+    "crates/bilive-core",
+    "crates/bilive-win32",
+    "crates/bilive-app",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["datbi201"]
+license = "MIT"

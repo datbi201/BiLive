@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+*.pdb
+*.exe
+*.msi
+*.zip
+config.local.toml
+.env
+
+desktop.ini

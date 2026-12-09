@@ -1,0 +1,13 @@
+[package]
+name = "bilive-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bilive-core = { path = "../bilive-core" }
+bilive-win32 = { path = "../bilive-win32" }
+eframe = "0.29"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tray-icon = "0.19"
+tracing = "0.1"
+tracing-subscriber = "0.3"
