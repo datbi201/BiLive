@@ -232,8 +232,27 @@ pub fn paste_bilingual_text(hwnd: isize, text: &str) -> Result<(), String> {
         write_clipboard_unicode(&utf16)?;
 
         if hwnd != 0 {
-            let _ = SetForegroundWindow(HWND(hwnd as *mut c_void));
-            std::thread::sleep(Duration::from_millis(45));
+            let h = HWND(hwnd as *mut c_void);
+            let fg_hwnd = GetForegroundWindow();
+            let fg_tid = if !fg_hwnd.0.is_null() {
+                GetWindowThreadProcessId(fg_hwnd, None)
+            } else {
+                0
+            };
+            let cur_tid = GetCurrentThreadId();
+            let attached = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let _ = BringWindowToTop(h);
+            let _ = SetForegroundWindow(h);
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+            std::thread::sleep(Duration::from_millis(75));
         }
 
         send_ctrl_v();
