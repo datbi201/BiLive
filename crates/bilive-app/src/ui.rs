@@ -56,6 +56,9 @@ pub struct BiLiveApp {
     visible: bool,
     hide_after_first_frame: bool,
     frame_count: u8,
+    /// Bộ font hiện tại của egui (font CJK/Thái chỉ được thêm khi bản dịch thực sự cần).
+    fonts: egui::FontDefinitions,
+    loaded_scripts: u8,
     show_settings: bool,
     focus_vi_next_frame: bool,
     target_ctx: Option<TargetInputContext>,
@@ -94,7 +97,8 @@ impl BiLiveApp {
         bilive_hwnd: isize,
         initial_visible: bool,
     ) -> Self {
-        install_multilingual_fonts(&cc.egui_ctx);
+        let fonts = base_fonts();
+        cc.egui_ctx.set_fonts(fonts.clone());
         // Ctrl +/− dùng để phóng chữ 2 ô soạn thảo, không phóng cả giao diện như mặc định của egui.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let (result_tx, result_rx) = std::sync::mpsc::channel();
@@ -127,6 +131,8 @@ impl BiLiveApp {
             visible: initial_visible,
             hide_after_first_frame: !initial_visible,
             frame_count: 0,
+            fonts,
+            loaded_scripts: 0,
             show_settings,
             focus_vi_next_frame: false,
             target_ctx: None,
@@ -185,6 +191,56 @@ impl BiLiveApp {
         if (next - self.config.editor_font_size).abs() > f32::EPSILON {
             self.config.editor_font_size = next;
             self.persist_config();
+        }
+    }
+
+    /// Nạp font cho các bộ chữ vừa xuất hiện (mỗi bộ chữ chỉ nạp đúng 1 font, 1 lần).
+    fn add_script_fonts(&mut self, ctx: &egui::Context, mask: u8) {
+        let needed = mask & !self.loaded_scripts;
+        if needed == 0 {
+            return;
+        }
+        self.loaded_scripts |= needed;
+        let groups: [(u8, &str, &[&str]); 4] = [
+            (
+                SCRIPT_JA,
+                "cjk_ja",
+                &[
+                    "C:\\Windows\\Fonts\\meiryo.ttc",
+                    "C:\\Windows\\Fonts\\YuGothR.ttc",
+                    "C:\\Windows\\Fonts\\msgothic.ttc",
+                ],
+            ),
+            (
+                SCRIPT_ZH,
+                "cjk_zh",
+                &["C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\simsun.ttc"],
+            ),
+            (SCRIPT_KO, "cjk_ko", &["C:\\Windows\\Fonts\\malgun.ttf"]),
+            (
+                SCRIPT_TH,
+                "thai",
+                &["C:\\Windows\\Fonts\\leelawui.ttf", "C:\\Windows\\Fonts\\tahoma.ttf"],
+            ),
+        ];
+        let mut changed = false;
+        for (bit, name, paths) in groups {
+            if needed & bit == 0 {
+                continue;
+            }
+            if let Some(data) = paths.iter().find_map(|p| read_font(p)) {
+                self.fonts.font_data.insert(name.to_owned(), data);
+                self.fonts
+                    .families
+                    .entry(egui::FontFamily::Proportional)
+                    .or_default()
+                    .push(name.to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            ctx.set_fonts(self.fonts.clone());
+            ctx.request_repaint();
         }
     }
 
@@ -445,7 +501,9 @@ impl eframe::App for BiLiveApp {
             if msg.seq == self.request_seq && !self.manual_override {
                 match msg.result {
                     Ok((text, note)) => {
+                        let mask = script_mask(&text);
                         self.translated_text = text;
+                        self.add_script_fonts(ctx, mask);
                         self.status_text = note;
                     }
                     Err(err) => {
@@ -526,6 +584,11 @@ impl eframe::App for BiLiveApp {
                     *g = (self.config.popup_width, self.config.popup_height);
                 }
             }
+        }
+
+        // Cửa sổ đang ẩn (chạy dưới khay): không dựng giao diện, tránh tốn CPU vô ích.
+        if !self.visible && !self.hide_after_first_frame {
+            return;
         }
 
         // 6. Consume Esc and Ctrl+Enter BEFORE TextEdit handles keys
@@ -624,6 +687,8 @@ impl eframe::App for BiLiveApp {
                 self.focus_vi_next_frame = false;
             }
             if vi_resp.changed() {
+                let mask = script_mask(&self.vi_text);
+                self.add_script_fonts(ctx, mask);
                 self.manual_override = false;
                 self.dirty_since = Some(Instant::now());
                 self.status_text = format!("Chờ ngừng gõ ({}ms)...", self.config.debounce_ms);
@@ -1040,42 +1105,62 @@ fn find_extension_dir() -> Option<PathBuf> {
     None
 }
 
-fn install_multilingual_fonts(ctx: &egui::Context) {
-    let candidates = [
+const SCRIPT_JA: u8 = 1;
+const SCRIPT_ZH: u8 = 2;
+const SCRIPT_KO: u8 = 4;
+const SCRIPT_TH: u8 = 8;
+
+/// Đọc font hệ thống và giữ cố định trong bộ nhớ (chỉ một bản, không bị egui sao chép lại).
+fn read_font(path: &str) -> Option<egui::FontData> {
+    let bytes = std::fs::read(path).ok()?;
+    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    Some(egui::FontData::from_static(leaked))
+}
+
+/// Font nền chỉ gồm Segoe UI (phủ tiếng Việt + Latin). Các font CJK/Thái mỗi cái 10–20 MB nên
+/// không nạp sẵn: trước đây nạp cả 10 font lúc khởi động làm app chiếm hơn 300 MB dù đang ẩn.
+fn base_fonts() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, path) in [
         ("vietnamese_ui", "C:\\Windows\\Fonts\\segoeui.ttf"),
         ("vietnamese_fallback", "C:\\Windows\\Fonts\\arial.ttf"),
-        ("cjk_ja_meiryo", "C:\\Windows\\Fonts\\meiryo.ttc"),
-        ("cjk_ja_yugoth", "C:\\Windows\\Fonts\\YuGothR.ttc"),
-        ("cjk_ja_msgothic", "C:\\Windows\\Fonts\\msgothic.ttc"),
-        ("cjk_ko_malgun", "C:\\Windows\\Fonts\\malgun.ttf"),
-        ("cjk_zh_msyh", "C:\\Windows\\Fonts\\msyh.ttc"),
-        ("cjk_zh_simsun", "C:\\Windows\\Fonts\\simsun.ttc"),
-        ("thai_leelawui", "C:\\Windows\\Fonts\\leelawui.ttf"),
-        ("thai_tahoma", "C:\\Windows\\Fonts\\tahoma.ttf"),
-    ];
-
-    let mut fonts = egui::FontDefinitions::default();
-    let mut loaded_names = Vec::new();
-
-    for (name, path) in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
+    ] {
+        if let Some(data) = read_font(path) {
+            fonts.font_data.insert(name.to_owned(), data);
             fonts
-                .font_data
-                .insert(name.to_owned(), egui::FontData::from_owned(bytes));
-            loaded_names.push(name.to_owned());
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, name.to_owned());
+            break;
         }
     }
+    fonts
+}
 
-    if !loaded_names.is_empty() {
-        let family = fonts
-            .families
-            .entry(egui::FontFamily::Proportional)
-            .or_default();
-        for (idx, name) in loaded_names.into_iter().enumerate() {
-            family.insert(idx, name);
+/// Cho biết văn bản cần những bộ chữ nào ngoài Latin/Việt.
+fn script_mask(text: &str) -> u8 {
+    let mut mask = 0u8;
+    for c in text.chars() {
+        let u = c as u32;
+        if u < 0x0E00 {
+            continue;
         }
-        ctx.set_fonts(fonts);
+        match u {
+            0x0E00..=0x0E7F => mask |= SCRIPT_TH,
+            0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => mask |= SCRIPT_JA,
+            0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => mask |= SCRIPT_KO,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0x3000..=0x303F | 0xFF00..=0xFFEF => {
+                mask |= SCRIPT_ZH
+            }
+            _ => {}
+        }
     }
+    // Có kana thì font tiếng Nhật đã phủ cả chữ Hán.
+    if mask & SCRIPT_JA != 0 {
+        mask &= !SCRIPT_ZH;
+    }
+    mask
 }
 
 /// Returns `(phys_x, phys_y, logical_x, logical_y)` for positioning the popup cleanly
@@ -1172,5 +1257,21 @@ mod tests {
             pick_preferred_chat_model(&catalog).as_deref(),
             Some("meta/llama-3.3-70b-instruct")
         );
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    #[test]
+    fn script_mask_nhan_dien_bo_chu() {
+        assert_eq!(script_mask("Xin chào, đây là tiếng Việt"), 0);
+        assert_eq!(script_mask("Hello world 123"), 0);
+        assert_eq!(script_mask("こんにちは世界"), SCRIPT_JA);
+        assert_eq!(script_mask("你好，世界"), SCRIPT_ZH);
+        assert_eq!(script_mask("안녕하세요"), SCRIPT_KO);
+        assert_eq!(script_mask("สวัสดี"), SCRIPT_TH);
+        assert_eq!(script_mask("Hi こんにちは 안녕"), SCRIPT_JA | SCRIPT_KO);
     }
 }

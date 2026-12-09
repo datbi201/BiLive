@@ -1,4 +1,4 @@
-# BiLive v0.2.3
+# BiLive v0.2.4
 
 <img src="crates/bilive-app/assets/icon_256.png" width="96" align="right" alt="BiLive icon">
 
