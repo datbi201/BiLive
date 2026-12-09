@@ -1,0 +1,42 @@
+name: build-windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag của release cần build và đính kèm file exe"
+        required: true
+        default: "v0.2.3"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Build bản release
+        run: cargo build --release -p bilive-app
+
+      - name: Đóng gói
+        shell: pwsh
+        run: |
+          $v = "${{ inputs.tag }}".TrimStart("v")
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/bilive-app.exe "dist/BiLive-$v-windows-x64.exe"
+          Compress-Archive -Path extension -DestinationPath "dist/BiLive-extension-$v.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BiLive-windows-x64
+          path: dist/*
+
+      - name: Đính kèm vào release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ inputs.tag }}" (Get-ChildItem dist/*).FullName --clobber
