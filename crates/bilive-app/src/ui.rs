@@ -1,11 +1,12 @@
 use crate::tray::{TrayAction, TrayController};
-use bilive_core::config::{AppConfig, ProviderKind};
+use bilive_core::config::{detect_provider_from_key, AppConfig, ProviderKind};
 use bilive_core::engine::{TranslateRequest, TranslatorEngine};
 use bilive_core::formatter::format_bilingual;
 use bilive_core::providers::build_provider;
 use bilive_core::{OutputMode, TargetLanguage, Tone};
 use bilive_win32::{paste_into_target, show_and_focus_hwnd, TargetInputContext, WakeCallback};
 use eframe::egui;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
@@ -16,6 +17,11 @@ pub struct TranslationResultMsg {
     pub result: Result<(String, String), String>,
 }
 
+pub struct ModelsResultMsg {
+    pub kind: ProviderKind,
+    pub result: Result<Vec<String>, String>,
+}
+
 pub struct BiLiveApp {
     config: AppConfig,
     enabled_flag: Arc<AtomicBool>,
@@ -24,6 +30,8 @@ pub struct BiLiveApp {
     result_tx: Sender<TranslationResultMsg>,
     test_rx: Receiver<Result<String, String>>,
     test_tx: Sender<Result<String, String>>,
+    models_rx: Receiver<ModelsResultMsg>,
+    models_tx: Sender<ModelsResultMsg>,
     runtime: tokio::runtime::Handle,
     engine: Arc<tokio::sync::Mutex<TranslatorEngine>>,
     tray: Option<TrayController>,
@@ -38,6 +46,8 @@ pub struct BiLiveApp {
     translated_text: String,
     status_text: String,
     test_status: String,
+    models_status: String,
+    discovered_models: HashMap<ProviderKind, Vec<String>>,
     dirty_since: Option<Instant>,
     request_seq: u64,
     manual_override: bool,
@@ -59,6 +69,7 @@ impl BiLiveApp {
         let tray = TrayController::new(config.enabled, wake).ok();
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let (test_tx, test_rx) = std::sync::mpsc::channel();
+        let (models_tx, models_rx) = std::sync::mpsc::channel();
         let show_settings = !config.has_valid_credentials();
 
         Self {
@@ -69,6 +80,8 @@ impl BiLiveApp {
             result_tx,
             test_rx,
             test_tx,
+            models_rx,
+            models_tx,
             runtime,
             engine: Arc::new(tokio::sync::Mutex::new(TranslatorEngine::new())),
             tray,
@@ -82,6 +95,8 @@ impl BiLiveApp {
             translated_text: String::new(),
             status_text: "Sẵn sàng (Ctrl+Shift+Click vào ô nhập liệu)".to_string(),
             test_status: String::new(),
+            models_status: String::new(),
+            discovered_models: HashMap::new(),
             dirty_since: None,
             request_seq: 0,
             manual_override: false,
@@ -176,6 +191,45 @@ impl BiLiveApp {
         });
     }
 
+    fn trigger_fetch_models(&mut self, ctx: &egui::Context) {
+        let kind = self.config.active_provider;
+        let provider = build_provider(&self.config);
+        let tx = self.models_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.models_status = format!("Đang kiểm tra model khả dụng ({})...", provider.name());
+
+        self.runtime.spawn(async move {
+            let res = provider.list_models().await.map_err(|e| e.to_string());
+            let _ = tx.send(ModelsResultMsg { kind, result: res });
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn detect_key_and_fetch_models(&mut self, ctx: &egui::Context) {
+        let prev_kind = self.config.active_provider;
+        let raw_key = self.config.active_profile().api_key.clone();
+        match detect_provider_from_key(&raw_key) {
+            Some(det) => {
+                if det.kind != prev_kind {
+                    self.config.profiles.get_mut(prev_kind).api_key.clear();
+                }
+                self.config.active_provider = det.kind;
+                let profile = self.config.active_profile_mut();
+                profile.api_key = raw_key;
+                if let Some(ep) = det.suggested_endpoint {
+                    profile.endpoint = ep;
+                }
+                self.test_status.clear();
+                self.models_status = format!("Đã nhận diện {} — đang tải danh sách model...", det.label);
+                self.trigger_fetch_models(ctx);
+            }
+            None => {
+                self.models_status = "Chưa nhận diện được định dạng key tự động. Chọn nhà cung cấp bên trên rồi bấm 'Kiểm tra model khả dụng'.".to_string();
+            }
+        }
+    }
+
     fn compute_popup_position(&self, target: &TargetInputContext) -> egui::Pos2 {
         compute_popup_position_from_metrics(
             target,
@@ -259,7 +313,7 @@ impl eframe::App for BiLiveApp {
             self.show_window(ctx);
         }
 
-        // 3. Receive async translation & connection test results
+        // 3. Receive async translation, connection test, and model discovery results
         while let Ok(msg) = self.result_rx.try_recv() {
             if msg.seq == self.request_seq && !self.manual_override {
                 match msg.result {
@@ -278,8 +332,33 @@ impl eframe::App for BiLiveApp {
                 Ok(msg) | Err(msg) => msg,
             };
         }
+        while let Ok(msg) = self.models_rx.try_recv() {
+            match msg.result {
+                Ok(models) => {
+                    let count = models.len();
+                    if msg.kind != ProviderKind::DeepLByok {
+                        let profile = self.config.profiles.get_mut(msg.kind);
+                        if (profile.model.trim().is_empty()
+                            || !models.iter().any(|m| m == &profile.model))
+                            && !models.is_empty()
+                        {
+                            profile.model = models[0].clone();
+                        }
+                    }
+                    self.discovered_models.insert(msg.kind, models);
+                    self.models_status = format!(
+                        "Key hợp lệ — tìm thấy {} mô hình khả dụng ({}).",
+                        count,
+                        msg.kind.label()
+                    );
+                }
+                Err(err) => {
+                    self.models_status = format!("Lỗi kiểm tra model: {err}");
+                }
+            }
+        }
 
-        // 4. Debounce timer check (only repaint continuously while waiting on debounce)
+        // 4. Debounce timer check
         if let Some(since) = self.dirty_since {
             let wait = Duration::from_millis(self.config.debounce_ms);
             let elapsed = since.elapsed();
@@ -343,7 +422,7 @@ impl eframe::App for BiLiveApp {
                 return;
             }
 
-            let avail_h = (ui.available_height() - 62.0).max(120.0);
+            let avail_h = (ui.available_height() - 72.0).max(110.0);
             let box_h = avail_h * 0.48;
 
             // Step 4A: Vietnamese input
@@ -364,7 +443,10 @@ impl eframe::App for BiLiveApp {
                 ctx.request_repaint_after(Duration::from_millis(self.config.debounce_ms));
             }
 
-            ui.add_space(4.0);
+            // Horizontal divider between the two languages in the composer
+            ui.add_space(3.0);
+            ui.separator();
+            ui.add_space(2.0);
 
             // Step 4B: Real-time translation output
             ui.horizontal(|ui| {
@@ -415,6 +497,11 @@ impl eframe::App for BiLiveApp {
                         );
                         ui.selectable_value(
                             &mut self.config.output_mode,
+                            OutputMode::ChatCompact,
+                            OutputMode::ChatCompact.label(),
+                        );
+                        ui.selectable_value(
+                            &mut self.config.output_mode,
                             OutputMode::ChatSlash,
                             OutputMode::ChatSlash.label(),
                         );
@@ -453,7 +540,7 @@ impl BiLiveApp {
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
-            ui.label("Động cơ dịch:");
+            ui.label("Nhà cung cấp API:");
             egui::ComboBox::from_id_salt("provider_kind")
                 .selected_text(self.config.active_provider.label())
                 .show_ui(ui, |ui| {
@@ -463,34 +550,43 @@ impl BiLiveApp {
                             .changed()
                         {
                             self.test_status.clear();
+                            self.models_status.clear();
                         }
                     }
                 });
         });
 
         let active_kind = self.config.active_provider;
-        {
-            let profile = self.config.active_profile_mut();
-
-            if active_kind.requires_api_key() {
-                ui.horizontal(|ui| {
-                    ui.label("API Key:");
-                    ui.add(egui::TextEdit::singleline(&mut profile.api_key).password(true));
-                });
-            }
-
-            if active_kind != ProviderKind::DeepLByok {
-                ui.horizontal(|ui| {
-                    ui.label("Model:");
-                    ui.text_edit_singleline(&mut profile.model);
-                });
-            }
-
+        if active_kind.requires_api_key() {
             ui.horizontal(|ui| {
-                ui.label("Endpoint:");
-                ui.text_edit_singleline(&mut profile.endpoint);
+                ui.label("API Key:");
+                let key_ref = &mut self.config.active_profile_mut().api_key;
+                ui.add(egui::TextEdit::singleline(key_ref).password(true));
             });
         }
+
+        if active_kind != ProviderKind::DeepLByok {
+            let fetched_list = self.discovered_models.get(&active_kind).cloned();
+            ui.horizontal(|ui| {
+                ui.label("Model:");
+                let model_ref = &mut self.config.active_profile_mut().model;
+                ui.text_edit_singleline(model_ref);
+                if let Some(models) = fetched_list {
+                    egui::ComboBox::from_id_salt("discovered_models_combo")
+                        .selected_text("Chọn model khả dụng")
+                        .show_ui(ui, |ui| {
+                            for m in &models {
+                                ui.selectable_value(model_ref, m.clone(), m);
+                            }
+                        });
+                }
+            });
+        }
+
+        ui.horizontal(|ui| {
+            ui.label("Endpoint:");
+            ui.text_edit_singleline(&mut self.config.active_profile_mut().endpoint);
+        });
 
         if active_kind == ProviderKind::DeepLByok {
             ui.horizontal(|ui| {
@@ -517,8 +613,19 @@ impl BiLiveApp {
             ui.add(egui::Slider::new(&mut self.config.debounce_ms, 200..=800));
         });
 
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Kiểm tra model khả dụng").clicked() {
+                self.trigger_fetch_models(ctx);
+            }
+            if active_kind.requires_api_key()
+                && ui.button("Tự nhận diện Key & Quét model").clicked()
+            {
+                self.detect_key_and_fetch_models(ctx);
+            }
+            if ui.button("Test dịch nhanh").clicked() {
+                self.trigger_connection_test(ctx);
+            }
             if ui.button("Lưu & Quay lại").clicked() {
                 let _ = self.config.save();
                 self.show_settings = false;
@@ -527,13 +634,14 @@ impl BiLiveApp {
                     self.trigger_translation(ctx);
                 }
             }
-            if ui.button("Kiểm tra kết nối (Test API)").clicked() {
-                self.trigger_connection_test(ctx);
-            }
         });
 
-        if !self.test_status.is_empty() {
+        if !self.models_status.is_empty() {
             ui.add_space(4.0);
+            ui.small(&self.models_status);
+        }
+        if !self.test_status.is_empty() {
+            ui.add_space(2.0);
             ui.small(&self.test_status);
         }
     }
@@ -549,6 +657,8 @@ fn install_multilingual_fonts(ctx: &egui::Context) {
         ("cjk_ko_malgun", "C:\\Windows\\Fonts\\malgun.ttf"),
         ("cjk_zh_msyh", "C:\\Windows\\Fonts\\msyh.ttc"),
         ("cjk_zh_simsun", "C:\\Windows\\Fonts\\simsun.ttc"),
+        ("thai_leelawui", "C:\\Windows\\Fonts\\leelawui.ttf"),
+        ("thai_tahoma", "C:\\Windows\\Fonts\\tahoma.ttf"),
     ];
 
     let mut fonts = egui::FontDefinitions::default();
@@ -625,7 +735,6 @@ mod tests {
             control_name: "Subject".to_string(),
         };
         let pos = compute_popup_position_from_metrics(&target, 480.0, 360.0);
-        // anchor_top logical = 80 -> 80 - 360 - 14 < 8, so flip below anchor_bottom logical = 120 + 10 = 130
         assert!((pos.x - 200.0).abs() < 0.01);
         assert!((pos.y - 130.0).abs() < 0.01);
     }
@@ -646,7 +755,6 @@ mod tests {
             control_name: "Chat".to_string(),
         };
         let pos = compute_popup_position_from_metrics(&target, 480.0, 360.0);
-        // Clamped within [-1912, -488]
         assert!((pos.x - (-488.0)).abs() < 0.01);
         assert!((pos.y - 426.0).abs() < 0.01);
     }

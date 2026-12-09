@@ -131,6 +131,80 @@ pub struct ProviderSignature {
     pub endpoint: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyDetection {
+    pub kind: ProviderKind,
+    pub suggested_endpoint: Option<String>,
+    pub label: &'static str,
+}
+
+fn is_uuid_like(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if *b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Detects the probable API provider (and compatible endpoint if applicable) from an API key format.
+pub fn detect_provider_from_key(api_key: &str) -> Option<KeyDetection> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("AIza") {
+        return Some(KeyDetection {
+            kind: ProviderKind::GeminiByok,
+            suggested_endpoint: Some(
+                "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            ),
+            label: "Google Gemini",
+        });
+    }
+    if trimmed.starts_with("sk-or-") {
+        return Some(KeyDetection {
+            kind: ProviderKind::OpenAiByok,
+            suggested_endpoint: Some(
+                "https://openrouter.ai/api/v1/chat/completions".to_string(),
+            ),
+            label: "OpenRouter (OpenAI-compatible)",
+        });
+    }
+    if trimmed.starts_with("gsk_") {
+        return Some(KeyDetection {
+            kind: ProviderKind::OpenAiByok,
+            suggested_endpoint: Some(
+                "https://api.groq.com/openai/v1/chat/completions".to_string(),
+            ),
+            label: "Groq (OpenAI-compatible)",
+        });
+    }
+    if trimmed.starts_with("sk-") {
+        return Some(KeyDetection {
+            kind: ProviderKind::OpenAiByok,
+            suggested_endpoint: Some("https://api.openai.com/v1/chat/completions".to_string()),
+            label: "OpenAI",
+        });
+    }
+    if trimmed.ends_with(":fx") || is_uuid_like(trimmed) {
+        return Some(KeyDetection {
+            kind: ProviderKind::DeepLByok,
+            suggested_endpoint: None,
+            label: "DeepL",
+        });
+    }
+    None
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -291,5 +365,30 @@ endpoint = "https://api.openai.com/v1/chat/completions"
         assert_eq!(cfg.profiles.openai.api_key, "sk-test");
         assert_eq!(cfg.profiles.openai.model, "gpt-4.1-mini");
         assert_eq!(cfg.profiles.gemini.model, "gemini-2.5-flash");
+    }
+
+    #[test]
+    fn detects_provider_from_api_key_prefixes() {
+        let gem = detect_provider_from_key("AIzaSyFakeKeyForTest123456").unwrap();
+        assert_eq!(gem.kind, ProviderKind::GeminiByok);
+
+        let oai = detect_provider_from_key("sk-proj-test123").unwrap();
+        assert_eq!(oai.kind, ProviderKind::OpenAiByok);
+        assert_eq!(
+            oai.suggested_endpoint.as_deref(),
+            Some("https://api.openai.com/v1/chat/completions")
+        );
+
+        let groq = detect_provider_from_key("gsk_test123").unwrap();
+        assert_eq!(groq.kind, ProviderKind::OpenAiByok);
+        assert_eq!(
+            groq.suggested_endpoint.as_deref(),
+            Some("https://api.groq.com/openai/v1/chat/completions")
+        );
+
+        let deepl_free = detect_provider_from_key("12345678-1234-1234-1234-1234567890ab:fx").unwrap();
+        assert_eq!(deepl_free.kind, ProviderKind::DeepLByok);
+
+        assert!(detect_provider_from_key("unknown-token").is_none());
     }
 }

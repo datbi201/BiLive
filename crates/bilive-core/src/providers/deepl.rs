@@ -39,8 +39,17 @@ impl DeepLProvider {
     fn resolve_target_lang(&self, lang: TargetLanguage) -> &str {
         match lang {
             TargetLanguage::English => &self.english_variant,
+            TargetLanguage::Portuguese => "PT-BR",
             _ => lang.code(),
         }
+    }
+
+    fn derive_usage_endpoint(&self) -> String {
+        let trimmed = self.endpoint.trim().trim_end_matches('/');
+        if let Some(prefix) = trimmed.strip_suffix("/translate") {
+            return format!("{prefix}/usage");
+        }
+        format!("{trimmed}/usage")
     }
 }
 
@@ -75,6 +84,24 @@ impl TranslationProvider for DeepLProvider {
             .ok_or_else(|| anyhow!("Phản hồi DeepL không hợp lệ"))?;
         Ok(text.trim().to_string())
     }
+
+    async fn list_models(&self) -> Result<Vec<String>> {
+        if self.api_key.trim().is_empty() {
+            return Err(anyhow!("Chưa nhập DeepL API Key để kiểm tra."));
+        }
+        let usage_url = self.derive_usage_endpoint();
+        let _resp: serde_json::Value = self
+            .client
+            .get(usage_url)
+            .header("Authorization", format!("DeepL-Auth-Key {}", self.api_key.trim()))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        Ok(vec!["EN-US".to_string(), "EN-GB".to_string()])
+    }
 }
 
 #[cfg(test)]
@@ -82,10 +109,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_deepl_english_variants() {
+    fn resolves_deepl_variants_and_usage_endpoint() {
         let us = DeepLProvider::new("key:fx".into(), String::new(), "EN-US".into());
         assert_eq!(us.resolve_target_lang(TargetLanguage::English), "EN-US");
+        assert_eq!(us.resolve_target_lang(TargetLanguage::Portuguese), "PT-BR");
+        assert_eq!(us.resolve_target_lang(TargetLanguage::Thai), "TH");
         assert_eq!(us.endpoint, "https://api-free.deepl.com/v2/translate");
+        assert_eq!(us.derive_usage_endpoint(), "https://api-free.deepl.com/v2/usage");
 
         let gb = DeepLProvider::new("key".into(), String::new(), "EN-GB".into());
         assert_eq!(gb.resolve_target_lang(TargetLanguage::English), "EN-GB");

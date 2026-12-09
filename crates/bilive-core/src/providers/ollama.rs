@@ -20,6 +20,23 @@ impl OllamaProvider {
     }
 }
 
+pub fn parse_ollama_models(resp: &serde_json::Value) -> Vec<String> {
+    let mut models = Vec::new();
+    if let Some(arr) = resp["models"].as_array() {
+        for item in arr {
+            if let Some(name) = item["name"].as_str() {
+                let s = name.trim();
+                if !s.is_empty() {
+                    models.push(s.to_string());
+                }
+            }
+        }
+    }
+    models.sort();
+    models.dedup();
+    models
+}
+
 #[async_trait]
 impl TranslationProvider for OllamaProvider {
     fn name(&self) -> &str {
@@ -55,5 +72,39 @@ impl TranslationProvider for OllamaProvider {
             .as_str()
             .ok_or_else(|| anyhow!("Phản hồi Ollama không hợp lệ"))?;
         Ok(text.trim().to_string())
+    }
+
+    async fn list_models(&self) -> Result<Vec<String>> {
+        let url = format!("{}/api/tags", self.endpoint);
+        let resp: serde_json::Value = self
+            .client
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let models = parse_ollama_models(&resp);
+        if models.is_empty() {
+            return Err(anyhow!("Ollama chưa có model nào (hãy chạy `ollama pull`)."));
+        }
+        Ok(models)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ollama_tags() {
+        let payload = json!({
+            "models": [
+                { "name": "qwen2.5:3b" },
+                { "name": "gemma3:4b" }
+            ]
+        });
+        assert_eq!(parse_ollama_models(&payload), vec!["gemma3:4b", "qwen2.5:3b"]);
     }
 }

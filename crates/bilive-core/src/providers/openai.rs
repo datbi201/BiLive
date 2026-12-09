@@ -22,6 +22,37 @@ impl OpenAiProvider {
     }
 }
 
+pub fn derive_models_endpoint(endpoint: &str) -> String {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "https://api.openai.com/v1/models".to_string();
+    }
+    if let Some(prefix) = trimmed.strip_suffix("/chat/completions") {
+        return format!("{prefix}/models");
+    }
+    if trimmed.ends_with("/models") {
+        return trimmed.to_string();
+    }
+    format!("{trimmed}/models")
+}
+
+pub fn parse_openai_models(resp: &serde_json::Value) -> Vec<String> {
+    let mut models = Vec::new();
+    if let Some(arr) = resp["data"].as_array() {
+        for item in arr {
+            if let Some(id) = item["id"].as_str() {
+                let s = id.trim();
+                if !s.is_empty() {
+                    models.push(s.to_string());
+                }
+            }
+        }
+    }
+    models.sort();
+    models.dedup();
+    models
+}
+
 #[async_trait]
 impl TranslationProvider for OpenAiProvider {
     fn name(&self) -> &str {
@@ -60,5 +91,56 @@ impl TranslationProvider for OpenAiProvider {
             .as_str()
             .ok_or_else(|| anyhow!("Phản hồi OpenAI không hợp lệ"))?;
         Ok(text.trim().to_string())
+    }
+
+    async fn list_models(&self) -> Result<Vec<String>> {
+        if self.api_key.trim().is_empty() {
+            return Err(anyhow!("Chưa nhập API Key để kiểm tra mô hình."));
+        }
+        let url = derive_models_endpoint(&self.endpoint);
+        let resp: serde_json::Value = self
+            .client
+            .get(url)
+            .bearer_auth(self.api_key.trim())
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let models = parse_openai_models(&resp);
+        if models.is_empty() {
+            return Err(anyhow!("API không trả về danh sách mô hình nào."));
+        }
+        Ok(models)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_models_url_from_chat_completions() {
+        assert_eq!(
+            derive_models_endpoint("https://api.openai.com/v1/chat/completions"),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            derive_models_endpoint("https://api.groq.com/openai/v1/chat/completions"),
+            "https://api.groq.com/openai/v1/models"
+        );
+    }
+
+    #[test]
+    fn parses_openai_models_sorted() {
+        let payload = json!({
+            "data": [
+                { "id": "gpt-4o-mini" },
+                { "id": "gpt-4.1-mini" },
+                { "id": "gpt-4o-mini" }
+            ]
+        });
+        assert_eq!(parse_openai_models(&payload), vec!["gpt-4.1-mini", "gpt-4o-mini"]);
     }
 }

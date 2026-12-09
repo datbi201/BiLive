@@ -34,6 +34,9 @@ pub struct EngineOutput {
 pub trait TranslationProvider: Send + Sync {
     fn name(&self) -> &str;
     async fn translate(&self, req: &TranslateRequest) -> Result<String>;
+    async fn list_models(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
