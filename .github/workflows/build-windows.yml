@@ -1,12 +1,22 @@
 name: build-windows
 
 on:
+  # Chạy tay: build lại một tag đã có.
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag của release cần build và đính kèm file exe"
+        description: "Tag của release cần build và đính kèm file exe (ví dụ v0.2.5)"
         required: true
-        default: "v0.2.3"
+  # Tự chạy khi đẩy mã lên main: build, tự tạo tag + release theo version trong Cargo.toml.
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "vendor/**"
+      - "extension/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/build-windows.yml"
 
 permissions:
   contents: write
@@ -17,7 +27,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.tag || github.sha }}
+
+      - name: Xác định version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ inputs.tag }}" -ne "") {
+            $tag = "${{ inputs.tag }}"
+          } else {
+            $m = Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1
+            $tag = "v" + $m.Matches[0].Groups[1].Value
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "v=$($tag.TrimStart('v'))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Build bản release
         run: cargo build --release -p bilive-app
@@ -25,7 +48,7 @@ jobs:
       - name: Đóng gói
         shell: pwsh
         run: |
-          $v = "${{ inputs.tag }}".TrimStart("v")
+          $v = "${{ steps.ver.outputs.v }}"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/release/bilive-app.exe "dist/BiLive-$v-windows-x64.exe"
           Compress-Archive -Path extension -DestinationPath "dist/BiLive-extension-$v.zip" -Force
@@ -35,8 +58,14 @@ jobs:
           name: BiLive-windows-x64
           path: dist/*
 
-      - name: Đính kèm vào release
+      - name: Tạo release (nếu chưa có) và đính kèm file
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ inputs.tag }}" (Get-ChildItem dist/*).FullName --clobber
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --target "${{ github.sha }}" --title "BiLive $tag" --generate-notes
+          }
+          gh release upload $tag (Get-ChildItem dist/*).FullName --clobber
