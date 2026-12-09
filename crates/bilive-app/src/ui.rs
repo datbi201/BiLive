@@ -428,7 +428,9 @@ impl eframe::App for BiLiveApp {
                             || !models.iter().any(|m| m == &profile.model))
                             && !models.is_empty()
                         {
-                            profile.model = models[0].clone();
+                            if let Some(best) = pick_preferred_chat_model(&models) {
+                                profile.model = best;
+                            }
                         }
                     }
                     self.discovered_models.insert(msg.kind, models);
@@ -749,6 +751,32 @@ impl BiLiveApp {
                 ui.text_edit_singleline(&mut self.config.active_profile_mut().endpoint);
             });
 
+            if active_kind == ProviderKind::OpenAiByok {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small("Preset:");
+                    if ui.small_button("OpenAI").clicked() {
+                        let p = self.config.active_profile_mut();
+                        p.endpoint = "https://api.openai.com/v1/chat/completions".to_string();
+                        p.model = "gpt-4o-mini".to_string();
+                    }
+                    if ui.small_button("NVIDIA NIM").clicked() {
+                        let p = self.config.active_profile_mut();
+                        p.endpoint = "https://integrate.api.nvidia.com/v1/chat/completions".to_string();
+                        p.model = "meta/llama-3.3-70b-instruct".to_string();
+                    }
+                    if ui.small_button("OpenRouter").clicked() {
+                        let p = self.config.active_profile_mut();
+                        p.endpoint = "https://openrouter.ai/api/v1/chat/completions".to_string();
+                        p.model = "google/gemini-2.5-flash".to_string();
+                    }
+                    if ui.small_button("Groq").clicked() {
+                        let p = self.config.active_profile_mut();
+                        p.endpoint = "https://api.groq.com/openai/v1/chat/completions".to_string();
+                        p.model = "llama-3.3-70b-versatile".to_string();
+                    }
+                });
+            }
+
             if active_kind == ProviderKind::DeepLByok {
                 ui.horizontal(|ui| {
                     ui.label("DeepL EN:");
@@ -810,6 +838,68 @@ impl BiLiveApp {
             ui.small(&self.test_status);
         }
     }
+}
+
+fn pick_preferred_chat_model(models: &[String]) -> Option<String> {
+    if models.is_empty() {
+        return None;
+    }
+    let blocked = [
+        "embed",
+        "rerank",
+        "guard",
+        "reward",
+        "whisper",
+        "tts",
+        "dall-e",
+        "moderation",
+        "image",
+        "audio",
+        "speech",
+        "deplot",
+        "kosmos",
+        "fuyu",
+        "neva",
+        "paligemma",
+        "vila",
+    ];
+    let preferred = [
+        "meta/llama-3.3-70b-instruct",
+        "meta/llama-3.1-8b-instruct",
+        "gpt-4o-mini",
+        "gemini-2.5-flash",
+        "qwen2.5",
+        "instruct",
+        "chat",
+        "llama-3",
+        "qwen",
+        "gemma",
+        "deepseek",
+        "mistral",
+        "nemotron",
+    ];
+
+    let chat_candidates: Vec<&String> = models
+        .iter()
+        .filter(|m| {
+            let low = m.to_ascii_lowercase();
+            !blocked.iter().any(|b| low.contains(b))
+        })
+        .collect();
+
+    for pat in preferred {
+        if let Some(found) = chat_candidates
+            .iter()
+            .find(|m| m.to_ascii_lowercase().contains(pat))
+        {
+            return Some((*found).clone());
+        }
+    }
+
+    chat_candidates
+        .first()
+        .map(|m| (*m).clone())
+        .or_else(|| models.first().cloned())
 }
 
 fn find_extension_dir() -> Option<PathBuf> {
@@ -946,5 +1036,19 @@ mod tests {
         assert!((ly - 426.0).abs() < 0.01);
         assert_eq!(px, -488);
         assert_eq!(py, 426);
+    }
+
+    #[test]
+    fn picks_chat_instruct_model_over_embedding_on_nvidia_catalog() {
+        let catalog = vec![
+            "adept/fuyu-8b".to_string(),
+            "baai/bge-m3".to_string(),
+            "meta/llama-3.3-70b-instruct".to_string(),
+            "nvidia/nv-embedqa-e5-v5".to_string(),
+        ];
+        assert_eq!(
+            pick_preferred_chat_model(&catalog).as_deref(),
+            Some("meta/llama-3.3-70b-instruct")
+        );
     }
 }

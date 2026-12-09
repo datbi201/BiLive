@@ -22,24 +22,130 @@ function waitForTabComplete(tabId, timeoutMs = 7000) {
       if (id === tabId && info.status === "complete") {
         clearTimeout(timer);
         chrome.tabs.onUpdated.removeListener(onUpdated);
-        setTimeout(resolve, 250);
+        setTimeout(resolve, 200);
       }
     }
     chrome.tabs.onUpdated.addListener(onUpdated);
   });
 }
 
-async function sendTabMessageWithRetry(tabId, payload) {
+async function ensureContentScript(tabId) {
   try {
-    return await chrome.tabs.sendMessage(tabId, payload);
+    return chrome.tabs.connect(tabId, { name: "bilive_job" });
   } catch (_e) {
-    // Tab might have been open before extension was installed/reloaded; inject content.js dynamically
-    await chrome.scripting?.executeScript?.({
-      target: { tabId },
-      files: ["content.js"],
-    }).catch(() => {});
-    return await chrome.tabs.sendMessage(tabId, payload);
+    await chrome.scripting
+      ?.executeScript?.({
+        target: { tabId },
+        files: ["content.js"],
+      })
+      .catch(() => {});
+    return chrome.tabs.connect(tabId, { name: "bilive_job" });
   }
+}
+
+function runJobOverPort(tabId, payload, allowInject = true) {
+  return new Promise(async (resolve, reject) => {
+    let port;
+    let settleTimer = null;
+    let hardTimer = null;
+    let latestText = "";
+    let tabHidden = false;
+    let started = false;
+    let finished = false;
+
+    const finish = (val, err) => {
+      if (finished) return;
+      finished = true;
+      if (settleTimer) clearTimeout(settleTimer);
+      if (hardTimer) clearTimeout(hardTimer);
+      try {
+        port?.disconnect();
+      } catch (_e) {}
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    try {
+      port = chrome.tabs.connect(tabId, { name: "bilive_job" });
+    } catch (e) {
+      finish(null, e);
+      return;
+    }
+
+    // Service worker timers are NOT throttled when the Chrome window is occluded!
+    hardTimer = setTimeout(() => {
+      if (latestText) {
+        finish(latestText, null);
+      } else if (tabHidden) {
+        finish(
+          null,
+          new Error(
+            "Chrome đang tạm dừng tab Google Translate vì cửa sổ bị che khuất hoàn toàn (Window Occlusion). Hãy để hở 1 góc nhỏ cửa sổ Translate."
+          )
+        );
+      } else {
+        finish(
+          null,
+          new Error("Không đọc được kết quả dịch trên trang Google Translate.")
+        );
+      }
+    }, 3500);
+
+    port.onDisconnect.addListener(async () => {
+      if (finished) return;
+      if (!started && allowInject) {
+        finished = true;
+        if (settleTimer) clearTimeout(settleTimer);
+        if (hardTimer) clearTimeout(hardTimer);
+        try {
+          await chrome.scripting?.executeScript?.({
+            target: { tabId },
+            files: ["content.js"],
+          });
+          const retryResult = await runJobOverPort(tabId, payload, false);
+          resolve(retryResult);
+        } catch (err) {
+          reject(err);
+        }
+        return;
+      }
+      if (latestText) finish(latestText, null);
+      else
+        finish(
+          null,
+          new Error(
+            "Mất kết nối tới tab Google Translate (hãy tải lại tab translate.google.com)."
+          )
+        );
+    });
+
+    port.onMessage.addListener((msg) => {
+      if (!msg) return;
+      if (msg.type === "STARTED") {
+        started = true;
+        tabHidden = Boolean(msg.hidden);
+        return;
+      }
+      if (msg.type === "ERROR") {
+        finish(null, new Error(msg.error || "Lỗi đọc trang Google Translate."));
+        return;
+      }
+      if (msg.type === "DONE") {
+        finish(msg.translated || "", null);
+        return;
+      }
+      if (msg.type === "CANDIDATE") {
+        latestText = msg.translated || "";
+        tabHidden = Boolean(msg.hidden);
+        if (settleTimer) clearTimeout(settleTimer);
+        settleTimer = setTimeout(() => {
+          if (latestText) finish(latestText, null);
+        }, 140);
+      }
+    });
+
+    port.postMessage(payload);
+  });
 }
 
 async function handleJob(job) {
@@ -62,7 +168,7 @@ async function handleJob(job) {
       needsNav = true;
     }
 
-    let response;
+    let translated;
     if (needsNav) {
       const targetUrl =
         `https://translate.google.com/?sl=${encodeURIComponent(job.sl)}` +
@@ -71,13 +177,13 @@ async function handleJob(job) {
         `&op=translate`;
       await chrome.tabs.update(tab.id, { url: targetUrl });
       await waitForTabComplete(tab.id);
-      response = await chrome.tabs.sendMessage(tab.id, {
+      translated = await runJobOverPort(tab.id, {
         type: "READ_TRANSLATION",
         expectedText: job.text,
         jobId: job.id,
       });
     } else {
-      response = await sendTabMessageWithRetry(tab.id, {
+      translated = await runJobOverPort(tab.id, {
         type: "TRANSLATE_IN_PLACE",
         text: job.text,
         jobId: job.id,
@@ -89,8 +195,8 @@ async function handleJob(job) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         id: job.id,
-        translated: response?.translated ?? "",
-        error: response?.error ?? null,
+        translated: translated ?? "",
+        error: null,
       }),
     });
   } catch (err) {
@@ -124,7 +230,6 @@ async function pollLoop() {
           await new Promise((r) => setTimeout(r, 1500));
         }
       } catch (_err) {
-        // BiLive desktop app is not running yet; retry gently
         await new Promise((r) => setTimeout(r, 1500));
       }
     }

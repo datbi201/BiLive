@@ -207,6 +207,15 @@ pub fn detect_provider_from_key(api_key: &str) -> Option<KeyDetection> {
             label: "OpenAI",
         });
     }
+    if trimmed.starts_with("nvapi-") {
+        return Some(KeyDetection {
+            kind: ProviderKind::OpenAiByok,
+            suggested_endpoint: Some(
+                "https://integrate.api.nvidia.com/v1/chat/completions".to_string(),
+            ),
+            label: "NVIDIA NIM (OpenAI-compatible)",
+        });
+    }
     if trimmed.ends_with(":fx") || is_uuid_like(trimmed) {
         return Some(KeyDetection {
             kind: ProviderKind::DeepLByok,
@@ -400,6 +409,13 @@ endpoint = "https://api.openai.com/v1/chat/completions"
 
         let deepl_free = detect_provider_from_key("12345678-1234-1234-1234-1234567890ab:fx").unwrap();
         assert_eq!(deepl_free.kind, ProviderKind::DeepLByok);
+
+        let nvidia = detect_provider_from_key("nvapi-test-key-123").unwrap();
+        assert_eq!(nvidia.kind, ProviderKind::OpenAiByok);
+        assert_eq!(
+            nvidia.suggested_endpoint.as_deref(),
+            Some("https://integrate.api.nvidia.com/v1/chat/completions")
+        );
 
         assert!(detect_provider_from_key("unknown-token").is_none());
     }

@@ -5,14 +5,23 @@ function findSourceTextarea() {
   );
 }
 
+// Use textContent (not innerText) so occluded/background DOM nodes are read without requiring paint/layout.
 function readTranslatedText() {
   const lineWrappers = Array.from(document.querySelectorAll('span[jsname="jqKxS"]'));
   if (lineWrappers.length > 0) {
-    const text = lineWrappers
-      .map((el) => (el.innerText || "").trim())
-      .filter((t) => t && t !== "Translating..." && t !== "Đang dịch...")
-      .join("\n");
-    if (text) return text;
+    const lines = lineWrappers
+      .map((el) => {
+        const parts = Array.from(el.querySelectorAll('span[jsname="W297wb"]'));
+        if (parts.length > 0) {
+          return parts
+            .map((p) => (p.textContent || "").trim())
+            .filter(Boolean)
+            .join(" ");
+        }
+        return (el.textContent || "").trim();
+      })
+      .filter((t) => t && t !== "Translating..." && t !== "Đang dịch...");
+    if (lines.length > 0) return lines.join("\n");
   }
 
   const spans = Array.from(document.querySelectorAll('span[jsname="W297wb"]'));
@@ -37,94 +46,84 @@ function setNativeTextareaValue(textarea, value) {
   } else {
     textarea.value = value;
   }
-  textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  try {
+    textarea.dispatchEvent(
+      new InputEvent("input", {
+        bubbles: true,
+        cancelable: true,
+        inputType: "insertText",
+        data: value,
+      })
+    );
+  } catch (_e) {
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  }
   textarea.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
-function waitForStableTranslation(prevText, expectChange, timeoutMs = 6500) {
-  return new Promise((resolve, reject) => {
-    let settledTimer = null;
-    let done = false;
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "bilive_job") return;
+  let observer = null;
 
-    const finish = (val, err) => {
-      if (done) return;
-      done = true;
-      clearTimeout(hardTimer);
-      if (settledTimer) clearTimeout(settledTimer);
+  const cleanup = () => {
+    if (observer) {
       observer.disconnect();
-      if (err) reject(err);
-      else resolve(val);
-    };
+      observer = null;
+    }
+  };
 
-    const hardTimer = setTimeout(() => {
-      const current = readTranslatedText();
-      if (current) finish(current, null);
-      else finish(null, new Error("Không đọc được kết quả dịch trên trang Google Translate."));
-    }, timeoutMs);
+  port.onDisconnect.addListener(cleanup);
 
-    const scheduleCheck = () => {
-      const current = readTranslatedText();
-      if (!current) return;
-      if (expectChange && prevText && current === prevText) {
+  port.onMessage.addListener((msg) => {
+    cleanup();
+    if (!msg) return;
+
+    const expectChange = msg.type === "TRANSLATE_IN_PLACE";
+    let prevOut = "";
+
+    if (expectChange) {
+      const ta = findSourceTextarea();
+      if (!ta) {
+        port.postMessage({
+          type: "ERROR",
+          error: "Không tìm thấy ô nhập liệu trên trang Google Translate.",
+        });
         return;
       }
-      if (settledTimer) clearTimeout(settledTimer);
-      settledTimer = setTimeout(() => {
-        const latest = readTranslatedText();
-        if (latest) finish(latest, null);
-      }, 140);
+      const incoming = String(msg.text || "");
+      const prevSource = (ta.value || "").trim();
+      prevOut = readTranslatedText();
+
+      if (prevSource === incoming.trim() && prevOut) {
+        port.postMessage({ type: "DONE", translated: prevOut });
+        return;
+      }
+      setNativeTextareaValue(ta, incoming);
+    }
+
+    const pushIfReady = () => {
+      const current = readTranslatedText();
+      if (!current) return;
+      if (expectChange && prevOut && current === prevOut) return;
+      port.postMessage({
+        type: "CANDIDATE",
+        translated: current,
+        hidden: Boolean(document.hidden),
+      });
     };
 
-    const observer = new MutationObserver(() => scheduleCheck());
+    observer = new MutationObserver(() => pushIfReady());
     observer.observe(document.body, {
       childList: true,
       subtree: true,
       characterData: true,
     });
 
-    scheduleCheck();
+    // Notify background immediately of visibility state + any already-rendered output
+    port.postMessage({
+      type: "STARTED",
+      hidden: Boolean(document.hidden),
+    });
+    pushIfReady();
   });
-}
-
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg?.type === "TRANSLATE_IN_PLACE") {
-    (async () => {
-      try {
-        const ta = findSourceTextarea();
-        if (!ta) {
-          sendResponse({ error: "Không tìm thấy ô nhập liệu trên trang Google Translate." });
-          return;
-        }
-        const incoming = String(msg.text || "");
-        const prevSource = (ta.value || "").trim();
-        const prevOut = readTranslatedText();
-
-        if (prevSource === incoming.trim() && prevOut) {
-          sendResponse({ translated: prevOut, error: null });
-          return;
-        }
-
-        setNativeTextareaValue(ta, incoming);
-        const translated = await waitForStableTranslation(prevOut, prevSource !== incoming.trim());
-        sendResponse({ translated, error: null });
-      } catch (e) {
-        sendResponse({ translated: null, error: e?.message || String(e) });
-      }
-    })();
-    return true;
-  }
-
-  if (msg?.type === "READ_TRANSLATION") {
-    (async () => {
-      try {
-        const translated = await waitForStableTranslation("", false);
-        sendResponse({ translated, error: null });
-      } catch (e) {
-        sendResponse({ translated: null, error: e?.message || String(e) });
-      }
-    })();
-    return true;
-  }
-
-  return false;
 });

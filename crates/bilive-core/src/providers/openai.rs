@@ -22,6 +22,22 @@ impl OpenAiProvider {
     }
 }
 
+/// Normalizes a user-supplied base URL (e.g. `https://integrate.api.nvidia.com/v1`)
+/// or full chat endpoint into `/chat/completions`.
+pub fn derive_chat_endpoint(endpoint: &str) -> String {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "https://api.openai.com/v1/chat/completions".to_string();
+    }
+    if trimmed.ends_with("/chat/completions") {
+        return trimmed.to_string();
+    }
+    if let Some(prefix) = trimmed.strip_suffix("/models") {
+        return format!("{prefix}/chat/completions");
+    }
+    format!("{trimmed}/chat/completions")
+}
+
 pub fn derive_models_endpoint(endpoint: &str) -> String {
     let trimmed = endpoint.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -76,9 +92,10 @@ impl TranslationProvider for OpenAiProvider {
                 { "role": "user", "content": req.text }
             ]
         });
+        let chat_url = derive_chat_endpoint(&self.endpoint);
         let resp: serde_json::Value = self
             .client
-            .post(&self.endpoint)
+            .post(chat_url)
             .bearer_auth(self.api_key.trim())
             .json(&body)
             .send()
@@ -121,14 +138,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn derives_models_url_from_chat_completions() {
+    fn derives_chat_and_models_urls_from_base_or_full_endpoint() {
+        assert_eq!(
+            derive_chat_endpoint("https://integrate.api.nvidia.com/v1"),
+            "https://integrate.api.nvidia.com/v1/chat/completions"
+        );
+        assert_eq!(
+            derive_chat_endpoint("https://integrate.api.nvidia.com/v1/chat/completions"),
+            "https://integrate.api.nvidia.com/v1/chat/completions"
+        );
+        assert_eq!(
+            derive_models_endpoint("https://integrate.api.nvidia.com/v1"),
+            "https://integrate.api.nvidia.com/v1/models"
+        );
         assert_eq!(
             derive_models_endpoint("https://api.openai.com/v1/chat/completions"),
             "https://api.openai.com/v1/models"
-        );
-        assert_eq!(
-            derive_models_endpoint("https://api.groq.com/openai/v1/chat/completions"),
-            "https://api.groq.com/openai/v1/models"
         );
     }
 
@@ -141,6 +166,9 @@ mod tests {
                 { "id": "gpt-4o-mini" }
             ]
         });
-        assert_eq!(parse_openai_models(&payload), vec!["gpt-4.1-mini", "gpt-4o-mini"]);
+        assert_eq!(
+            parse_openai_models(&payload),
+            vec!["gpt-4.1-mini", "gpt-4o-mini"]
+        );
     }
 }
