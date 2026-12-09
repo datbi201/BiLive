@@ -431,7 +431,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bilive-app"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bilive-core",
  "bilive-win32",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "bilive-core"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "bilive-win32"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "tracing",
  "windows 0.58.0",
@@ -917,8 +917,6 @@ dependencies = [
 [[package]]
 name = "eframe"
 version = "0.29.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ac2645a9bf4826eb4e91488b1f17b8eaddeef09396706b2f14066461338e24f"
 dependencies = [
  "ahash",
  "bytemuck",

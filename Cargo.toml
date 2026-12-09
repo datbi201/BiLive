@@ -5,9 +5,10 @@ members = [
     "crates/bilive-app",
 ]
 resolver = "2"
+exclude = ["vendor"]
 
 [workspace.package]
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 authors = ["datbi201"]
 license = "MIT"
@@ -19,3 +20,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Bản eframe 0.29.1 đã vá: không đặt ControlFlow::Poll cho cửa sổ đang ẩn (xem vendor/eframe/src/native/run.rs).
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }

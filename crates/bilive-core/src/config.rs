@@ -33,6 +33,12 @@ impl ProviderKind {
         }
     }
 
+    /// Văn phong (Thân mật/Lịch sự) chỉ có tác dụng với các nhà cung cấp dùng prompt (LLM).
+    /// Google Translate (tab web) và DeepL chỉ nhận văn bản + ngôn ngữ đích nên bỏ qua văn phong.
+    pub fn supports_tone(&self) -> bool {
+        matches!(self, Self::GeminiByok | Self::OpenAiByok | Self::OllamaLocal)
+    }
+
     pub fn requires_api_key(&self) -> bool {
         !matches!(self, Self::OllamaLocal | Self::GoogleTranslateWeb)
     }
@@ -238,6 +244,8 @@ pub struct AppConfig {
     pub target_lang: TargetLanguage,
     pub tone: Tone,
     pub output_mode: OutputMode,
+    /// Khi xuất kết quả: true = kèm văn bản gốc (song ngữ), false = chỉ bản dịch.
+    pub include_source: bool,
     pub popup_width: f32,
     pub popup_height: f32,
     pub active_provider: ProviderKind,
@@ -260,6 +268,7 @@ impl Default for AppConfig {
             target_lang: TargetLanguage::English,
             tone: Tone::Casual,
             output_mode: OutputMode::ChatNewline,
+            include_source: true,
             popup_width: 480.0,
             popup_height: 360.0,
             active_provider: ProviderKind::GeminiByok,
@@ -399,6 +408,21 @@ mod tests {
         cfg.active_provider = ProviderKind::GeminiByok;
         assert_eq!(cfg.active_profile().api_key, "gem-key");
         assert_eq!(cfg.active_profile().model, "gemini-2.5-flash");
+    }
+
+    #[test]
+    fn tone_only_applies_to_prompt_based_providers() {
+        assert!(ProviderKind::GeminiByok.supports_tone());
+        assert!(ProviderKind::OpenAiByok.supports_tone());
+        assert!(ProviderKind::OllamaLocal.supports_tone());
+        assert!(!ProviderKind::GoogleTranslateWeb.supports_tone());
+        assert!(!ProviderKind::DeepLByok.supports_tone());
+    }
+
+    #[test]
+    fn old_config_without_include_source_defaults_to_true() {
+        let cfg: AppConfig = toml::from_str("enabled = true\n").unwrap();
+        assert!(cfg.include_source);
     }
 
     #[test]

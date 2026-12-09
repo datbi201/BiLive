@@ -387,6 +387,7 @@ impl BiLiveApp {
             &self.translated_text,
             self.config.target_lang,
             self.config.output_mode,
+            self.config.include_source,
         );
         if combined.is_empty() {
             return;
@@ -765,7 +766,12 @@ impl eframe::App for BiLiveApp {
                         );
                     });
 
-                if ui.button(self.config.tone.label()).clicked() {
+                ui.checkbox(&mut self.config.include_source, "Gồm văn bản gốc");
+
+                // Văn phong chỉ có tác dụng với Gemini/OpenAI/Ollama; Google Translate và DeepL bỏ qua.
+                if self.config.active_provider.supports_tone()
+                    && ui.button(self.config.tone.label()).clicked()
+                {
                     self.config.tone = match self.config.tone {
                         Tone::Casual => Tone::Formal,
                         Tone::Formal => Tone::Casual,

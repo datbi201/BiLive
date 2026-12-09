@@ -1,4 +1,4 @@
-# BiLive v0.2.4
+# BiLive v0.2.5
 
 <img src="crates/bilive-app/assets/icon_256.png" width="96" align="right" alt="BiLive icon">
 
@@ -17,6 +17,8 @@
 - **Xuất song ngữ `Ctrl + Enter`:** ghép tiếng Việt + bản dịch, dán vào đúng cửa sổ đích.
   - Clipboard cũ được sao lưu đủ mọi định dạng (chữ, ảnh, file) và khôi phục sau khi dán.
   - Nội dung tạm không lọt vào Lịch sử clipboard (Win+V).
+  - Tick **Gồm văn bản gốc** để xuất cả tiếng Việt + bản dịch; bỏ tick để chỉ xuất bản dịch.
+- **Văn phong Thân mật / Lịch sự:** chỉ có tác dụng với Gemini, OpenAI/compatible và Ollama (gửi kèm trong prompt). Google Translate (tab web) và DeepL chỉ nhận văn bản + ngôn ngữ đích nên nút này tự ẩn đi.
 
 ## Bảo mật
 
