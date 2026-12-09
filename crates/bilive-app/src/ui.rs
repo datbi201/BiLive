@@ -1,13 +1,17 @@
 use crate::tray::{NativeTrayAction, TrayHandle};
-use bilive_core::config::{detect_provider_from_key, AppConfig, ProviderKind};
+use bilive_core::config::{
+    detect_provider_from_key, AppConfig, ProviderKind, MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE,
+};
 use bilive_core::engine::{TranslateRequest, TranslatorEngine};
 use bilive_core::formatter::format_bilingual;
 use bilive_core::providers::build_provider;
 use bilive_core::providers::google_web::GoogleWebBridge;
 use bilive_core::{OutputMode, TargetLanguage, Tone};
+use crate::secure::save_config;
 use bilive_win32::{
-    centered_pos_on_cursor_monitor, hide_window_win32, paste_into_target, shutdown_mouse_hook,
-    wake_and_focus_window, TargetInputContext,
+    centered_pos_on_cursor_monitor, hide_window_win32, is_autostart_enabled, paste_into_target,
+    secret_store_available, set_autostart, shutdown_mouse_hook, wake_and_focus_window,
+    TargetInputContext,
 };
 use eframe::egui;
 use std::collections::HashMap;
@@ -65,7 +69,12 @@ pub struct BiLiveApp {
     discovered_models: HashMap<ProviderKind, Vec<String>>,
     dirty_since: Option<Instant>,
     request_seq: u64,
+    /// Task dịch đang chạy; bị hủy ngay khi có yêu cầu mới/xóa nháp để không xếp hàng các
+    /// yêu cầu cũ (trước đây chúng vẫn chạy hết và giữ khóa engine).
+    translation_task: Option<tokio::task::AbortHandle>,
     manual_override: bool,
+    autostart_enabled: bool,
+    startup_status: String,
 }
 
 impl BiLiveApp {
@@ -86,6 +95,8 @@ impl BiLiveApp {
         initial_visible: bool,
     ) -> Self {
         install_multilingual_fonts(&cc.egui_ctx);
+        // Ctrl +/− dùng để phóng chữ 2 ô soạn thảo, không phóng cả giao diện như mặc định của egui.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let (test_tx, test_rx) = std::sync::mpsc::channel();
         let (models_tx, models_rx) = std::sync::mpsc::channel();
@@ -129,7 +140,10 @@ impl BiLiveApp {
             discovered_models: HashMap::new(),
             dirty_since: None,
             request_seq: 0,
+            translation_task: None,
             manual_override: false,
+            autostart_enabled: is_autostart_enabled(),
+            startup_status: String::new(),
         }
     }
 
@@ -157,7 +171,31 @@ impl BiLiveApp {
         hide_window_win32(self.bilive_hwnd);
     }
 
+    fn persist_config(&mut self) {
+        self.config.enabled = self.enabled_flag.load(Ordering::Relaxed);
+        if let Err(e) = save_config(&self.config) {
+            tracing::warn!("Lưu cấu hình thất bại: {e}");
+        }
+    }
+
+    fn change_editor_font(&mut self, delta: f32) {
+        let next = (self.config.editor_font_size + delta)
+            .round()
+            .clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
+        if (next - self.config.editor_font_size).abs() > f32::EPSILON {
+            self.config.editor_font_size = next;
+            self.persist_config();
+        }
+    }
+
+    fn cancel_translation(&mut self) {
+        if let Some(task) = self.translation_task.take() {
+            task.abort();
+        }
+    }
+
     fn clear_draft(&mut self) {
+        self.cancel_translation();
         self.vi_text.clear();
         self.translated_text.clear();
         self.manual_override = false;
@@ -183,6 +221,7 @@ impl BiLiveApp {
 
     fn trigger_translation(&mut self, ctx: &egui::Context) {
         let input = self.vi_text.clone();
+        self.cancel_translation();
         if input.trim().is_empty() {
             self.translated_text.clear();
             self.status_text = "Sẵn sàng".to_string();
@@ -200,7 +239,7 @@ impl BiLiveApp {
 
         self.status_text = format!("Đang dịch ({})...", provider.name());
 
-        self.runtime.spawn(async move {
+        let task = self.runtime.spawn(async move {
             let mut guard = engine.lock().await;
             let res = guard
                 .translate_incremental(&provider, &provider_sig, &input, lang, tone)
@@ -217,6 +256,7 @@ impl BiLiveApp {
             let _ = tx.send(TranslationResultMsg { seq, result: res });
             repaint_ctx.request_repaint();
         });
+        self.translation_task = Some(task.abort_handle());
     }
 
     fn trigger_connection_test(&mut self, ctx: &egui::Context) {
@@ -313,7 +353,7 @@ impl BiLiveApp {
 impl eframe::App for BiLiveApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.config.enabled = self.enabled_flag.load(Ordering::Relaxed);
-        let _ = self.config.save();
+        self.persist_config();
         shutdown_mouse_hook();
         self.tray_handle.shutdown();
     }
@@ -322,7 +362,7 @@ impl eframe::App for BiLiveApp {
         self.config.enabled = self.enabled_flag.load(Ordering::Relaxed);
 
         if self.allow_quit.load(Ordering::SeqCst) {
-            let _ = self.config.save();
+            self.persist_config();
             shutdown_mouse_hook();
             self.tray_handle.shutdown();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -370,12 +410,15 @@ impl eframe::App for BiLiveApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                         480.0, 360.0,
                     )));
-                    let _ = self.config.save();
+                    self.persist_config();
                     self.show_window(ctx, pos, None);
+                }
+                NativeTrayAction::EnabledChanged => {
+                    self.persist_config();
                 }
                 NativeTrayAction::Quit => {
                     self.allow_quit.store(true, Ordering::SeqCst);
-                    let _ = self.config.save();
+                    self.persist_config();
                     shutdown_mouse_hook();
                     self.tray_handle.shutdown();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -498,6 +541,20 @@ impl eframe::App for BiLiveApp {
         {
             self.export_and_paste(ctx);
         }
+        if !self.show_settings {
+            let (zoom_in, zoom_out) = ctx.input_mut(|i| {
+                let zin = i.consume_key(egui::Modifiers::CTRL, egui::Key::Plus)
+                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::Equals);
+                let zout = i.consume_key(egui::Modifiers::CTRL, egui::Key::Minus);
+                (zin, zout)
+            });
+            if zoom_in {
+                self.change_editor_font(1.0);
+            }
+            if zoom_out {
+                self.change_editor_font(-1.0);
+            }
+        }
 
         egui::CentralPanel::default().show(ctx, |ui| {
             // Header
@@ -530,11 +587,36 @@ impl eframe::App for BiLiveApp {
             let avail_h = (ui.available_height() - 72.0).max(110.0);
             let box_h = avail_h * 0.48;
 
-            // Step 4A: Vietnamese input
-            ui.label("Nhập tiếng Việt:");
+            let editor_font = egui::FontId::proportional(self.config.editor_font_size);
+
+            // Step 4A: Vietnamese input (+ nút cỡ chữ cho cả 2 ô)
+            ui.horizontal(|ui| {
+                ui.label("Nhập tiếng Việt:");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_up = self.config.editor_font_size < MAX_EDITOR_FONT_SIZE;
+                    let can_down = self.config.editor_font_size > MIN_EDITOR_FONT_SIZE;
+                    if ui
+                        .add_enabled(can_up, egui::Button::new(" + ").small())
+                        .on_hover_text("Phóng to chữ (Ctrl + =)")
+                        .clicked()
+                    {
+                        self.change_editor_font(1.0);
+                    }
+                    ui.small(format!("{:.0} pt", self.config.editor_font_size));
+                    if ui
+                        .add_enabled(can_down, egui::Button::new(" − ").small())
+                        .on_hover_text("Thu nhỏ chữ (Ctrl + −)")
+                        .clicked()
+                    {
+                        self.change_editor_font(-1.0);
+                    }
+                    ui.small("Cỡ chữ:");
+                });
+            });
             let vi_resp = ui.add_sized(
                 [ui.available_width(), box_h],
                 egui::TextEdit::multiline(&mut self.vi_text)
+                    .font(editor_font.clone())
                     .hint_text("Gõ tiếng Việt tại đây..."),
             );
             if self.focus_vi_next_frame {
@@ -563,6 +645,7 @@ impl eframe::App for BiLiveApp {
             let tr_resp = ui.add_sized(
                 [ui.available_width(), box_h],
                 egui::TextEdit::multiline(&mut self.translated_text)
+                    .font(editor_font)
                     .hint_text("Bản dịch tự động hiển thị tại đây..."),
             );
             if tr_resp.changed() {
@@ -726,6 +809,9 @@ impl BiLiveApp {
                     let key_ref = &mut self.config.active_profile_mut().api_key;
                     ui.add(egui::TextEdit::singleline(key_ref).password(true));
                 });
+                if secret_store_available() {
+                    ui.small("🔒 API key được lưu mã hóa trong Windows Credential Manager, không ghi vào config.toml.");
+                }
             }
 
             if active_kind != ProviderKind::DeepLByok {
@@ -798,6 +884,42 @@ impl BiLiveApp {
             }
         }
 
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.label("Khởi động");
+            let mut autostart = self.autostart_enabled;
+            if ui
+                .checkbox(&mut autostart, "Chạy cùng Windows")
+                .on_hover_text("Tự mở BiLive khi đăng nhập Windows (chỉ cho tài khoản hiện tại)")
+                .changed()
+            {
+                match set_autostart(autostart) {
+                    Ok(()) => {
+                        self.autostart_enabled = autostart;
+                        self.startup_status = if autostart {
+                            "Đã bật chạy cùng Windows ✓".to_string()
+                        } else {
+                            "Đã tắt chạy cùng Windows".to_string()
+                        };
+                    }
+                    Err(e) => {
+                        self.autostart_enabled = is_autostart_enabled();
+                        self.startup_status = format!("Lỗi: {e}");
+                    }
+                }
+            }
+            if ui
+                .checkbox(&mut self.config.start_in_tray, "Chạy thẳng xuống system tray")
+                .on_hover_text("Khi mở BiLive chỉ hiện icon ở khay hệ thống, không bật cửa sổ")
+                .changed()
+            {
+                self.persist_config();
+            }
+            if !self.startup_status.is_empty() {
+                ui.small(&self.startup_status);
+            }
+        });
+
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Debounce (ms):");
@@ -820,7 +942,7 @@ impl BiLiveApp {
                 self.trigger_connection_test(ctx);
             }
             if ui.button("Lưu & Quay lại").clicked() {
-                let _ = self.config.save();
+                self.persist_config();
                 self.show_settings = false;
                 if !self.vi_text.trim().is_empty() {
                     self.manual_override = false;

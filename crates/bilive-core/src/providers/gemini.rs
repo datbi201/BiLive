@@ -19,11 +19,54 @@ impl GeminiProvider {
             endpoint.trim_end_matches('/').to_string()
         };
         Self {
-            client: Client::new(),
+            client: crate::http::shared_client(),
             api_key,
             model,
             endpoint: ep,
         }
+    }
+}
+
+
+impl GeminiProvider {
+    async fn send_generate(
+        &self,
+        url: &str,
+        prompt: &str,
+        disable_thinking: bool,
+    ) -> Result<serde_json::Value> {
+        let mut generation = json!({ "temperature": 0.2 });
+        if disable_thinking {
+            generation["thinkingConfig"] = json!({ "thinkingBudget": 0 });
+        }
+        let body = json!({
+            "contents": [{ "parts": [{ "text": prompt }] }],
+            "generationConfig": generation
+        });
+        let rb = self
+            .client
+            .post(url)
+            .header("x-goog-api-key", self.api_key.trim())
+            .json(&body);
+        let resp = crate::http::send_with_retry(rb).await?;
+        Ok(resp.json().await?)
+    }
+}
+
+/// Chỉ dòng `gemini-2.5-flash*` cho phép `thinkingBudget = 0` (2.5 Pro bắt buộc > 0).
+fn supports_zero_thinking_budget(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("gemini-2.5-flash")
+}
+
+fn is_bad_request(res: &Result<serde_json::Value>) -> bool {
+    match res {
+        Err(e) => e
+            .downcast_ref::<reqwest::Error>()
+            .and_then(|re| re.status())
+            .map(|s| s == reqwest::StatusCode::BAD_REQUEST)
+            .unwrap_or(false),
+        Ok(_) => false,
     }
 }
 
@@ -72,20 +115,14 @@ impl TranslationProvider for GeminiProvider {
             req.tone.prompt_instruction(),
             req.text
         );
-        let body = json!({
-            "contents": [{ "parts": [{ "text": prompt }] }],
-            "generationConfig": { "temperature": 0.2 }
-        });
-        let resp: serde_json::Value = self
-            .client
-            .post(url)
-            .header("x-goog-api-key", self.api_key.trim())
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        // Gemini 2.5 Flash mặc định "suy nghĩ" trước khi trả lời -> thêm vài giây cho việc dịch.
+        // Tắt thinking (budget = 0) cho dòng 2.5 Flash; nếu API từ chối thì gửi lại không kèm.
+        let disable_thinking = supports_zero_thinking_budget(&self.model);
+        let mut resp = self.send_generate(&url, &prompt, disable_thinking).await;
+        if disable_thinking && is_bad_request(&resp) {
+            resp = self.send_generate(&url, &prompt, false).await;
+        }
+        let resp = resp?;
 
         let text = resp["candidates"][0]["content"]["parts"][0]["text"]
             .as_str()
@@ -98,15 +135,11 @@ impl TranslationProvider for GeminiProvider {
             return Err(anyhow!("Chưa nhập Gemini API Key để kiểm tra mô hình."));
         }
         let url = format!("{}/models?pageSize=100", self.endpoint);
-        let resp: serde_json::Value = self
+        let rb = self
             .client
             .get(url)
-            .header("x-goog-api-key", self.api_key.trim())
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+            .header("x-goog-api-key", self.api_key.trim());
+        let resp: serde_json::Value = crate::http::send_with_retry(rb).await?.json().await?;
 
         let models = parse_gemini_models(&resp);
         if models.is_empty() {
@@ -119,6 +152,14 @@ impl TranslationProvider for GeminiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_thinking_budget_only_for_25_flash() {
+        assert!(supports_zero_thinking_budget("gemini-2.5-flash"));
+        assert!(supports_zero_thinking_budget("gemini-2.5-flash-lite"));
+        assert!(!supports_zero_thinking_budget("gemini-2.5-pro"));
+        assert!(!supports_zero_thinking_budget("gemini-1.5-flash"));
+    }
 
     #[test]
     fn parses_and_filters_gemini_models() {

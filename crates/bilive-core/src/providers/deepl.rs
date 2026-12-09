@@ -1,5 +1,5 @@
 use crate::engine::{TranslateRequest, TranslationProvider};
-use crate::TargetLanguage;
+use crate::{TargetLanguage, Tone};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use reqwest::Client;
@@ -29,7 +29,7 @@ impl DeepLProvider {
             "EN-US".to_string()
         };
         Self {
-            client: Client::new(),
+            client: crate::http::shared_client(),
             api_key,
             endpoint: ep,
             english_variant: variant,
@@ -53,6 +53,43 @@ impl DeepLProvider {
     }
 }
 
+
+const DEEPL_MAX_TEXTS_PER_REQUEST: usize = 50;
+
+impl DeepLProvider {
+    async fn translate_texts(
+        &self,
+        texts: &[String],
+        target_lang: TargetLanguage,
+    ) -> Result<Vec<String>> {
+        if self.api_key.trim().is_empty() {
+            return Err(anyhow!("Chưa nhập DeepL API Key trong Cài đặt lõi dịch."));
+        }
+        let body = json!({
+            "text": texts,
+            "source_lang": "VI",
+            "target_lang": self.resolve_target_lang(target_lang),
+        });
+        let rb = self
+            .client
+            .post(&self.endpoint)
+            .header("Authorization", format!("DeepL-Auth-Key {}", self.api_key.trim()))
+            .json(&body);
+        let resp: serde_json::Value = crate::http::send_with_retry(rb).await?.json().await?;
+        let items = resp["translations"]
+            .as_array()
+            .ok_or_else(|| anyhow!("Phản hồi DeepL không hợp lệ"))?;
+        let out: Vec<String> = items
+            .iter()
+            .map(|t| t["text"].as_str().unwrap_or("").trim().to_string())
+            .collect();
+        if out.len() != texts.len() {
+            return Err(anyhow!("DeepL trả về số câu không khớp"));
+        }
+        Ok(out)
+    }
+}
+
 #[async_trait]
 impl TranslationProvider for DeepLProvider {
     fn name(&self) -> &str {
@@ -60,29 +97,30 @@ impl TranslationProvider for DeepLProvider {
     }
 
     async fn translate(&self, req: &TranslateRequest) -> Result<String> {
-        if self.api_key.trim().is_empty() {
-            return Err(anyhow!("Chưa nhập DeepL API Key trong Cài đặt lõi dịch."));
-        }
-        let body = json!({
-            "text": [req.text],
-            "source_lang": "VI",
-            "target_lang": self.resolve_target_lang(req.target_lang),
-        });
-        let resp: serde_json::Value = self
-            .client
-            .post(&self.endpoint)
-            .header("Authorization", format!("DeepL-Auth-Key {}", self.api_key.trim()))
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+        let mut out = self
+            .translate_texts(std::slice::from_ref(&req.text), req.target_lang)
             .await?;
+        out.pop()
+            .ok_or_else(|| anyhow!("Phản hồi DeepL không hợp lệ"))
+    }
 
-        let text = resp["translations"][0]["text"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Phản hồi DeepL không hợp lệ"))?;
-        Ok(text.trim().to_string())
+    fn supports_batch(&self) -> bool {
+        true
+    }
+
+    /// DeepL nhận mảng `text` (tối đa 50 phần tử/yêu cầu) và giữ nguyên thứ tự:
+    /// gộp nhiều câu vào 1 request thay vì 1 request/câu.
+    async fn translate_batch(
+        &self,
+        texts: &[String],
+        target_lang: TargetLanguage,
+        _tone: Tone,
+    ) -> Result<Vec<String>> {
+        let mut all = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(DEEPL_MAX_TEXTS_PER_REQUEST) {
+            all.extend(self.translate_texts(chunk, target_lang).await?);
+        }
+        Ok(all)
     }
 
     async fn list_models(&self) -> Result<Vec<String>> {
@@ -90,15 +128,11 @@ impl TranslationProvider for DeepLProvider {
             return Err(anyhow!("Chưa nhập DeepL API Key để kiểm tra."));
         }
         let usage_url = self.derive_usage_endpoint();
-        let _resp: serde_json::Value = self
+        let rb = self
             .client
             .get(usage_url)
-            .header("Authorization", format!("DeepL-Auth-Key {}", self.api_key.trim()))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+            .header("Authorization", format!("DeepL-Auth-Key {}", self.api_key.trim()));
+        let _resp: serde_json::Value = crate::http::send_with_retry(rb).await?.json().await?;
 
         Ok(vec!["EN-US".to_string(), "EN-GB".to_string()])
     }

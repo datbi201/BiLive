@@ -7,13 +7,14 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 authors = ["datbi201"]
 license = "MIT"
 
 [profile.release]
-opt-level = "z"
+# "3": ưu tiên tốc độ (giao diện egui vẽ lại mỗi khung hình); "z" nhỏ hơn nhưng chậm hơn.
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"

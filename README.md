@@ -1,18 +1,35 @@
-# BiLive (MVP v0.1.0)
+# BiLive v0.2.3
+
+<img src="crates/bilive-app/assets/icon_256.png" width="96" align="right" alt="BiLive icon">
 
 Ứng dụng Desktop Windows viết bằng Rust giúp soạn thảo văn bản song ngữ theo thời gian thực cho Chat (Zalo, Teams, Slack) và Email (Outlook, Gmail).
 
-## Tính năng MVP (Giai đoạn 1)
+## Tính năng
 
-- **Kích hoạt thông minh `Ctrl + Shift + Click`:** Tự kiểm tra qua Windows UI Automation, chỉ mở cửa sổ phụ khi click đúng ô nhập liệu (`Edit` / `Document`).
-- **System Tray Icon:** Chuột phải để **Enable / Disable** nhanh, mở Cài đặt lõi dịch, đặt lại kích thước cửa sổ hoặc Thoát.
-- **Cửa sổ phụ Resizable:** Kéo thay đổi kích thước tự do, ghi nhớ kích thước, luôn nổi phía trên ô nhập liệu.
-- **Lõi dịch tách rời (`bilive-core`):** Hỗ trợ **BYOK** (Gemini Flash, OpenAI/OpenAI-compatible, DeepL) và **Local AI** (Ollama offline), kèm **Debounce** + **Autocheck theo đoạn** + hủy request cũ chống race condition.
-- **Xuất song ngữ an toàn (`Ctrl + Enter`):** Tự ghép Tiếng Việt + Bản dịch, sao lưu Clipboard cũ, dán vào đúng cửa sổ đích và khôi phục Clipboard.
+- **Kích hoạt `Ctrl + Shift + Click`** vào ô nhập liệu (kiểm tra bằng Windows UI Automation, hỗ trợ cả Zalo PC / Electron).
+- **Icon khay hệ thống:**
+  - **1 click**: bật/tắt nhanh (icon xanh = đang bật, xám = tạm tắt).
+  - **Kích đúp**: mở cửa sổ soạn thảo.
+  - **Chuột phải**: menu Cài đặt, Đặt lại kích thước, Thoát.
+- **Khởi động:** trong Cài đặt có **Chạy cùng Windows** và **Chạy thẳng xuống system tray**.
+- **Cỡ chữ 2 ô soạn thảo:** nút **− / +** (hoặc `Ctrl + −` / `Ctrl + =`), ghi nhớ giữa các lần mở.
+- **Lõi dịch (`bilive-core`):** Gemini, OpenAI/OpenAI-compatible (OpenRouter, Groq, NVIDIA NIM), DeepL, Ollama offline, tab Google Translate qua extension. Có debounce, cache theo câu, hủy yêu cầu cũ khi gõ tiếp, dịch theo lô (DeepL, Google Translate), timeout và thử lại.
+- **Xuất song ngữ `Ctrl + Enter`:** ghép tiếng Việt + bản dịch, dán vào đúng cửa sổ đích.
+  - Clipboard cũ được sao lưu đủ mọi định dạng (chữ, ảnh, file) và khôi phục sau khi dán.
+  - Nội dung tạm không lọt vào Lịch sử clipboard (Win+V).
 
-## Build nhanh trên Windows
+## Bảo mật
+
+- API key lưu trong **Windows Credential Manager** (mục `BiLive/...`), không ghi vào `config.toml`. Key của bản cũ được chuyển tự động ở lần chạy đầu.
+- Cầu nối `127.0.0.1:17890` chỉ nhận yêu cầu từ extension BiLive, chặn trang web lạ.
+
+## Build trên Windows
 
 ```powershell
 cargo test -p bilive-core
 cargo build --release -p bilive-app
 ```
+
+Icon được nhúng vào `bilive-app.exe` lúc build (cần `rc.exe` của Windows SDK, có sẵn khi cài Rust MSVC; nếu thiếu thì chỉ cảnh báo).
+
+Extension Chrome/Edge nằm trong thư mục `extension/` (xem `extension/README.txt`).

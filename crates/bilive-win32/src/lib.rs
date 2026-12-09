@@ -1,7 +1,11 @@
 #[cfg(windows)]
+pub mod autostart;
+#[cfg(windows)]
 pub mod hook;
 #[cfg(windows)]
 pub mod paste;
+#[cfg(windows)]
+pub mod secrets;
 #[cfg(windows)]
 pub mod tray;
 #[cfg(windows)]
@@ -34,6 +38,7 @@ pub enum NativeTrayAction {
     OpenComposer,
     OpenSettings,
     ResetSize,
+    EnabledChanged,
     Quit,
 }
 
@@ -137,4 +142,58 @@ pub fn centered_pos_on_cursor_monitor(popup_w: f32, popup_h: f32) -> (i32, i32, 
 #[cfg(windows)]
 pub fn centered_pos_on_cursor_monitor(popup_w: f32, popup_h: f32) -> (i32, i32, f32, f32) {
     uia::centered_pos_on_cursor_monitor(popup_w, popup_h)
+}
+
+// ---------- Chạy cùng Windows ----------
+
+#[cfg(not(windows))]
+pub const AUTOSTART_ARG: &str = "--autostart";
+#[cfg(windows)]
+pub use autostart::AUTOSTART_ARG;
+
+#[cfg(not(windows))]
+pub fn is_autostart_enabled() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn is_autostart_enabled() -> bool {
+    autostart::is_autostart_enabled()
+}
+
+#[cfg(not(windows))]
+pub fn set_autostart(_enable: bool) -> Result<(), String> {
+    Err("Chạy cùng Windows chỉ hỗ trợ trên Windows.".to_string())
+}
+
+#[cfg(windows)]
+pub fn set_autostart(enable: bool) -> Result<(), String> {
+    autostart::set_autostart(enable)
+}
+
+// ---------- Lưu API key an toàn ----------
+
+/// `true` nếu nền tảng có kho bí mật (Windows Credential Manager).
+pub fn secret_store_available() -> bool {
+    cfg!(windows)
+}
+
+#[cfg(not(windows))]
+pub fn read_secret(_name: &str) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+pub fn read_secret(name: &str) -> Option<String> {
+    secrets::read_secret(name)
+}
+
+#[cfg(not(windows))]
+pub fn write_secret(_name: &str, _secret: &str) -> Result<(), String> {
+    Err("Không có kho bí mật trên nền tảng này.".to_string())
+}
+
+#[cfg(windows)]
+pub fn write_secret(name: &str, secret: &str) -> Result<(), String> {
+    secrets::write_secret(name, secret)
 }

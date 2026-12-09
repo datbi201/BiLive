@@ -13,7 +13,7 @@ pub struct OllamaProvider {
 impl OllamaProvider {
     pub fn new(endpoint: String, model: String) -> Self {
         Self {
-            client: Client::new(),
+            client: crate::http::shared_client(),
             endpoint: endpoint.trim_end_matches('/').to_string(),
             model,
         }
@@ -58,15 +58,13 @@ impl TranslationProvider for OllamaProvider {
                 { "role": "user", "content": req.text }
             ]
         });
-        let resp: serde_json::Value = self
+        // Model local chạy CPU có thể chậm: nới timeout riêng cho Ollama.
+        let rb = self
             .client
             .post(url)
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+            .timeout(std::time::Duration::from_secs(90))
+            .json(&body);
+        let resp: serde_json::Value = crate::http::send_with_retry(rb).await?.json().await?;
 
         let text = resp["message"]["content"]
             .as_str()
@@ -76,14 +74,8 @@ impl TranslationProvider for OllamaProvider {
 
     async fn list_models(&self) -> Result<Vec<String>> {
         let url = format!("{}/api/tags", self.endpoint);
-        let resp: serde_json::Value = self
-            .client
-            .get(url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let rb = self.client.get(url).timeout(std::time::Duration::from_secs(5));
+        let resp: serde_json::Value = crate::http::send_with_retry(rb).await?.json().await?;
 
         let models = parse_ollama_models(&resp);
         if models.is_empty() {

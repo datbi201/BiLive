@@ -14,7 +14,7 @@ pub struct OpenAiProvider {
 impl OpenAiProvider {
     pub fn new(api_key: String, model: String, endpoint: String) -> Self {
         Self {
-            client: Client::new(),
+            client: crate::http::shared_client(),
             api_key,
             model,
             endpoint,
@@ -93,16 +93,12 @@ impl TranslationProvider for OpenAiProvider {
             ]
         });
         let chat_url = derive_chat_endpoint(&self.endpoint);
-        let resp: serde_json::Value = self
+        let rb = self
             .client
             .post(chat_url)
             .bearer_auth(self.api_key.trim())
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+            .json(&body);
+        let resp: serde_json::Value = crate::http::send_with_retry(rb).await?.json().await?;
 
         let text = resp["choices"][0]["message"]["content"]
             .as_str()
@@ -115,15 +111,8 @@ impl TranslationProvider for OpenAiProvider {
             return Err(anyhow!("Chưa nhập API Key để kiểm tra mô hình."));
         }
         let url = derive_models_endpoint(&self.endpoint);
-        let resp: serde_json::Value = self
-            .client
-            .get(url)
-            .bearer_auth(self.api_key.trim())
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let rb = self.client.get(url).bearer_auth(self.api_key.trim());
+        let resp: serde_json::Value = crate::http::send_with_retry(rb).await?.json().await?;
 
         let models = parse_openai_models(&resp);
         if models.is_empty() {

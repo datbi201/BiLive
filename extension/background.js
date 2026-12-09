@@ -1,4 +1,6 @@
 const BRIDGE_URL = "http://127.0.0.1:17890";
+// Không cần quyền "tabs": host_permissions cho translate.google.com đủ để tìm/điều khiển tab đó
+// (chrome.tabs.query lọc theo url chỉ trả về tab thuộc host được cấp quyền).
 let pollingRunning = false;
 
 async function findGoogleTranslateTab() {
@@ -27,20 +29,6 @@ function waitForTabComplete(tabId, timeoutMs = 7000) {
     }
     chrome.tabs.onUpdated.addListener(onUpdated);
   });
-}
-
-async function ensureContentScript(tabId) {
-  try {
-    return chrome.tabs.connect(tabId, { name: "bilive_job" });
-  } catch (_e) {
-    await chrome.scripting
-      ?.executeScript?.({
-        target: { tabId },
-        files: ["content.js"],
-      })
-      .catch(() => {});
-    return chrome.tabs.connect(tabId, { name: "bilive_job" });
-  }
 }
 
 function runJobOverPort(tabId, payload, allowInject = true) {

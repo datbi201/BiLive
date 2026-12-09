@@ -1,8 +1,8 @@
 use crate::config::ProviderSignature;
 use crate::{TargetLanguage, Tone};
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -37,16 +37,37 @@ pub trait TranslationProvider: Send + Sync {
         4
     }
     async fn translate(&self, req: &TranslateRequest) -> Result<String>;
+    /// Provider có thể dịch nhiều câu trong một lần gọi (DeepL, tab Google Translate).
+    fn supports_batch(&self) -> bool {
+        false
+    }
+    /// Dịch một lô câu, giữ nguyên thứ tự. Engine tự quay về dịch từng câu nếu lô lỗi
+    /// hoặc số câu trả về không khớp.
+    async fn translate_batch(
+        &self,
+        _texts: &[String],
+        _target_lang: TargetLanguage,
+        _tone: Tone,
+    ) -> Result<Vec<String>> {
+        Err(anyhow!("Provider không hỗ trợ dịch theo lô"))
+    }
     async fn list_models(&self) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
+/// Phần chung của mọi khóa cache trong một lần dịch (dùng `Arc` để khỏi clone
+/// `ProviderSignature` - 2 `String` - cho từng câu).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct CacheCtx {
     provider: ProviderSignature,
     target_lang: TargetLanguage,
     tone: Tone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    ctx: Arc<CacheCtx>,
     segment: String,
 }
 
@@ -117,7 +138,7 @@ pub fn split_sentences_safe(line: &str) -> Vec<String> {
 pub fn split_paragraphs_and_sentences(input: &str) -> Vec<Vec<String>> {
     input
         .split('\n')
-        .map(|line| split_sentences_safe(line))
+        .map(split_sentences_safe)
         .collect()
 }
 
@@ -184,40 +205,71 @@ impl TranslatorEngine {
         target_lang: TargetLanguage,
         tone: Tone,
     ) -> Result<EngineOutput> {
+        let ctx = Arc::new(CacheCtx {
+            provider: provider_sig.clone(),
+            target_lang,
+            tone,
+        });
         let paragraphs = split_paragraphs_and_sentences(input);
-        let flat_segments: Vec<String> = paragraphs.iter().flatten().cloned().collect();
+        // Mỗi câu chỉ được clone đúng một lần (vào khóa); khóa dùng lại cho cả lượt tra cứu
+        // lẫn lượt ghép kết quả.
+        let keys: Vec<Vec<CacheKey>> = paragraphs
+            .iter()
+            .map(|para| {
+                para.iter()
+                    .map(|seg| CacheKey {
+                        ctx: ctx.clone(),
+                        segment: seg.clone(),
+                    })
+                    .collect()
+            })
+            .collect();
+        let total_segments: usize = keys.iter().map(Vec::len).sum();
 
         let mut cache_hits = 0usize;
         let mut retranslated_indices = Vec::new();
-        let mut missing_keys: Vec<CacheKey> = Vec::new();
-        let mut seen_missing: HashMap<CacheKey, ()> = HashMap::new();
-
-        for (idx, seg) in flat_segments.iter().enumerate() {
-            let key = CacheKey {
-                provider: provider_sig.clone(),
-                target_lang,
-                tone,
-                segment: seg.clone(),
-            };
-            if self.cache.contains_key(&key) {
-                cache_hits += 1;
-            } else {
-                if idx < self.last_segments.len() && self.last_segments[idx] != *seg {
-                    retranslated_indices.push(idx + 1);
-                }
-                if !seen_missing.contains_key(&key) {
-                    seen_missing.insert(key.clone(), ());
-                    missing_keys.push(key);
+        let mut missing: Vec<CacheKey> = Vec::new();
+        {
+            let mut seen: HashSet<&CacheKey> = HashSet::new();
+            for (idx, key) in keys.iter().flatten().enumerate() {
+                if self.cache.contains_key(key) {
+                    cache_hits += 1;
+                } else {
+                    if idx < self.last_segments.len() && self.last_segments[idx] != key.segment {
+                        retranslated_indices.push(idx + 1);
+                    }
+                    if seen.insert(key) {
+                        missing.push(key.clone());
+                    }
                 }
             }
         }
 
-        if !missing_keys.is_empty() {
+        // 1) Lô: một lần gọi cho tất cả câu còn thiếu (nếu provider hỗ trợ).
+        if provider.supports_batch() && missing.len() >= 2 {
+            let texts: Vec<String> = missing.iter().map(|k| k.segment.clone()).collect();
+            match provider.translate_batch(&texts, target_lang, tone).await {
+                Ok(out) if out.len() == missing.len() && out.iter().all(|t| !t.trim().is_empty()) => {
+                    for (key, translated) in missing.drain(..).zip(out) {
+                        self.insert_cache(key, translated);
+                    }
+                }
+                Ok(out) => tracing::warn!(
+                    "Dịch theo lô trả về {} kết quả cho {} câu; chuyển sang dịch từng câu",
+                    out.len(),
+                    missing.len()
+                ),
+                Err(e) => tracing::warn!("Dịch theo lô lỗi ({e}); chuyển sang dịch từng câu"),
+            }
+        }
+
+        // 2) Từng câu, song song có giới hạn (đường dự phòng / provider không hỗ trợ lô).
+        if !missing.is_empty() {
             let limit = provider.max_concurrency().clamp(1, MAX_CONCURRENT_TRANSLATIONS);
             let semaphore = Arc::new(Semaphore::new(limit));
             let mut join_set: JoinSet<Result<(CacheKey, String)>> = JoinSet::new();
 
-            for key in missing_keys {
+            for key in missing {
                 let permit_sem = semaphore.clone();
                 let prov = provider.clone();
                 join_set.spawn(async move {
@@ -227,8 +279,8 @@ impl TranslatorEngine {
                         .map_err(|e| anyhow::anyhow!("Semaphore lỗi: {e}"))?;
                     let req = TranslateRequest {
                         text: key.segment.clone(),
-                        target_lang: key.target_lang,
-                        tone: key.tone,
+                        target_lang: key.ctx.target_lang,
+                        tone: key.ctx.tone,
                     };
                     let translated = prov.translate(&req).await?;
                     Ok((key, translated))
@@ -241,32 +293,26 @@ impl TranslatorEngine {
             }
         }
 
-        let mut translated_lines = Vec::with_capacity(paragraphs.len());
-        for para in &paragraphs {
-            if para.is_empty() {
-                translated_lines.push(String::new());
-                continue;
-            }
-            let mut line_parts = Vec::with_capacity(para.len());
-            for seg in para {
-                let key = CacheKey {
-                    provider: provider_sig.clone(),
-                    target_lang,
-                    tone,
-                    segment: seg.clone(),
-                };
-                let tr = self.cache.get(&key).cloned().unwrap_or_default();
-                line_parts.push(tr);
-            }
-            translated_lines.push(line_parts.join(" "));
+        // Tiếng Trung/Nhật không dùng dấu cách giữa các câu.
+        let sentence_sep = match target_lang {
+            TargetLanguage::Chinese | TargetLanguage::Japanese => "",
+            _ => " ",
+        };
+        let mut translated_lines = Vec::with_capacity(keys.len());
+        for para in &keys {
+            let parts: Vec<&str> = para
+                .iter()
+                .map(|k| self.cache.get(k).map(String::as_str).unwrap_or(""))
+                .collect();
+            translated_lines.push(parts.join(sentence_sep));
         }
 
-        self.last_segments = flat_segments.clone();
+        self.last_segments = paragraphs.into_iter().flatten().collect();
 
         Ok(EngineOutput {
             translated: translated_lines.join("\n"),
             cache_hits,
-            total_segments: flat_segments.len(),
+            total_segments,
             retranslated_indices,
         })
     }
@@ -433,5 +479,116 @@ mod tests {
         let elapsed = start.elapsed();
         assert_eq!(out.total_segments, 4);
         assert!(elapsed < Duration::from_millis(130), "elapsed: {:?}", elapsed);
+    }
+
+    struct BatchProvider {
+        batch_calls: AtomicUsize,
+        single_calls: AtomicUsize,
+        broken: bool,
+    }
+
+    #[async_trait]
+    impl TranslationProvider for BatchProvider {
+        fn name(&self) -> &str {
+            "batch"
+        }
+        async fn translate(&self, req: &TranslateRequest) -> Result<String> {
+            self.single_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(format!("S:{}", req.text))
+        }
+        fn supports_batch(&self) -> bool {
+            true
+        }
+        async fn translate_batch(
+            &self,
+            texts: &[String],
+            _target_lang: TargetLanguage,
+            _tone: Tone,
+        ) -> Result<Vec<String>> {
+            self.batch_calls.fetch_add(1, Ordering::SeqCst);
+            let mut out: Vec<String> = texts.iter().map(|t| format!("B:{t}")).collect();
+            if self.broken {
+                out.pop();
+            }
+            Ok(out)
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_provider_translates_missing_segments_in_one_call() {
+        let raw = Arc::new(BatchProvider {
+            batch_calls: AtomicUsize::new(0),
+            single_calls: AtomicUsize::new(0),
+            broken: false,
+        });
+        let provider: Arc<dyn TranslationProvider> = raw.clone();
+        let mut engine = TranslatorEngine::new();
+        let s = sig(ProviderKind::DeepLByok, "EN-US");
+        let out = engine
+            .translate_incremental(&provider, &s, "Một. Hai. Ba.", TargetLanguage::English, Tone::Casual)
+            .await
+            .unwrap();
+        assert_eq!(out.translated, "B:Một. B:Hai. B:Ba.");
+        assert_eq!(raw.batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(raw.single_calls.load(Ordering::SeqCst), 0);
+
+        // Sửa một câu: chỉ 1 câu thiếu -> không cần gọi lô, chỉ dịch đúng câu đó.
+        let out = engine
+            .translate_incremental(&provider, &s, "Một. Bốn. Ba.", TargetLanguage::English, Tone::Casual)
+            .await
+            .unwrap();
+        assert_eq!(out.translated, "B:Một. S:Bốn. B:Ba.");
+        assert_eq!(out.cache_hits, 2);
+        assert_eq!(raw.batch_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_per_segment_when_batch_result_mismatches() {
+        let raw = Arc::new(BatchProvider {
+            batch_calls: AtomicUsize::new(0),
+            single_calls: AtomicUsize::new(0),
+            broken: true,
+        });
+        let provider: Arc<dyn TranslationProvider> = raw.clone();
+        let mut engine = TranslatorEngine::new();
+        let s = sig(ProviderKind::GoogleTranslateWeb, "tab");
+        let out = engine
+            .translate_incremental(&provider, &s, "Một. Hai. Ba.", TargetLanguage::English, Tone::Casual)
+            .await
+            .unwrap();
+        assert_eq!(out.translated, "S:Một. S:Hai. S:Ba.");
+        assert_eq!(raw.batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(raw.single_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn cjk_targets_join_sentences_without_space() {
+        let provider: Arc<dyn TranslationProvider> = Arc::new(MockProvider::new("c"));
+        let mut engine = TranslatorEngine::new();
+        let s = sig(ProviderKind::GeminiByok, "m");
+        let zh = engine
+            .translate_incremental(&provider, &s, "Một. Hai.", TargetLanguage::Chinese, Tone::Casual)
+            .await
+            .unwrap();
+        assert_eq!(zh.translated, "[c:ZH] Một.[c:ZH] Hai.");
+        let en = engine
+            .translate_incremental(&provider, &s, "Một. Hai.", TargetLanguage::English, Tone::Casual)
+            .await
+            .unwrap();
+        assert_eq!(en.translated, "[c:EN] Một. [c:EN] Hai.");
+    }
+
+    #[tokio::test]
+    async fn duplicate_sentences_are_translated_once() {
+        let raw = Arc::new(MockProvider::new("d"));
+        let provider: Arc<dyn TranslationProvider> = raw.clone();
+        let mut engine = TranslatorEngine::new();
+        let s = sig(ProviderKind::GeminiByok, "m");
+        let out = engine
+            .translate_incremental(&provider, &s, "Vâng. Vâng. Vâng.", TargetLanguage::English, Tone::Casual)
+            .await
+            .unwrap();
+        assert_eq!(out.total_segments, 3);
+        assert_eq!(raw.calls.load(Ordering::Relaxed), 1);
     }
 }

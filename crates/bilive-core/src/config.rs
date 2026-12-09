@@ -3,7 +3,7 @@ use anyhow::Result;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProviderKind {
@@ -226,6 +226,10 @@ pub fn detect_provider_from_key(api_key: &str) -> Option<KeyDetection> {
     None
 }
 
+pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 15.0;
+pub const MIN_EDITOR_FONT_SIZE: f32 = 10.0;
+pub const MAX_EDITOR_FONT_SIZE: f32 = 32.0;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -239,6 +243,10 @@ pub struct AppConfig {
     pub active_provider: ProviderKind,
     pub deepl_english_variant: String,
     pub profiles: ProviderProfiles,
+    /// Khởi động thẳng xuống khay hệ thống (không mở cửa sổ), nếu đã có thông tin đăng nhập.
+    pub start_in_tray: bool,
+    /// Cỡ chữ (pt logic) của 2 ô soạn thảo chính, chỉnh bằng nút +/−.
+    pub editor_font_size: f32,
     /// Optional legacy field from v0.1.0; migrated automatically when loaded.
     #[serde(skip_serializing)]
     pub provider: Option<LegacyProviderConfig>,
@@ -257,6 +265,8 @@ impl Default for AppConfig {
             active_provider: ProviderKind::GeminiByok,
             deepl_english_variant: "EN-US".to_string(),
             profiles: ProviderProfiles::default(),
+            start_in_tray: true,
+            editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             provider: None,
         }
     }
@@ -294,6 +304,12 @@ impl AppConfig {
         if self.deepl_english_variant != "EN-GB" {
             self.deepl_english_variant = "EN-US".to_string();
         }
+        if !self.editor_font_size.is_finite() {
+            self.editor_font_size = DEFAULT_EDITOR_FONT_SIZE;
+        }
+        self.editor_font_size = self
+            .editor_font_size
+            .clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
     }
 
     pub fn active_profile(&self) -> &ProviderProfile {
@@ -326,22 +342,43 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = Self::from_toml_str(&raw) {
-                return cfg;
+        Self::load_from(&Self::config_path())
+    }
+
+    /// Đọc cấu hình; nếu file hỏng thì giữ lại bản sao `.bak` (chứa API key) thay vì lặng lẽ
+    /// bị ghi đè bằng cấu hình mặc định ở lần lưu kế tiếp.
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        match Self::from_toml_str(&raw) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                tracing::warn!("Cấu hình {} không đọc được ({e}); dùng mặc định", path.display());
+                let _ = fs::copy(path, path.with_extension("toml.bak"));
+                Self::default()
             }
         }
-        Self::default()
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = Self::config_path();
+        self.save_to(&Self::config_path())
+    }
+
+    /// Ghi nguyên tử: ghi ra file tạm rồi đổi tên đè lên file thật, nên mất điện/crash giữa
+    /// chừng không để lại file cấu hình cụt (làm mất API key).
+    pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let raw = toml::to_string_pretty(self)?;
-        fs::write(path, raw)?;
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, &raw)?;
+        if let Err(e) = fs::rename(&tmp, path) {
+            tracing::warn!("Đổi tên file cấu hình tạm thất bại ({e}); ghi trực tiếp");
+            fs::write(path, &raw)?;
+            let _ = fs::remove_file(&tmp);
+        }
         Ok(())
     }
 }
@@ -418,5 +455,52 @@ endpoint = "https://api.openai.com/v1/chat/completions"
         );
 
         assert!(detect_provider_from_key("unknown-token").is_none());
+    }
+
+    fn temp_cfg_path(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("bilive-test-{tag}-{}-{nanos}", std::process::id()))
+            .join("config.toml")
+    }
+
+    #[test]
+    fn save_is_atomic_and_roundtrips() {
+        let path = temp_cfg_path("save");
+        let mut cfg = AppConfig::default();
+        cfg.active_profile_mut().api_key = "AIzaRoundTrip".to_string();
+        cfg.save_to(&path).unwrap();
+        assert!(!path.with_extension("toml.tmp").exists());
+        let loaded = AppConfig::load_from(&path);
+        assert_eq!(loaded.profiles.gemini.api_key, "AIzaRoundTrip");
+        // Ghi đè lần 2 vẫn được (rename đè file cũ).
+        cfg.debounce_ms = 500;
+        cfg.save_to(&path).unwrap();
+        assert_eq!(AppConfig::load_from(&path).debounce_ms, 500);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn corrupt_config_is_backed_up_not_lost() {
+        let path = temp_cfg_path("corrupt");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "debounce_ms = [not valid toml").unwrap();
+        let cfg = AppConfig::load_from(&path);
+        assert_eq!(cfg.debounce_ms, 350);
+        let bak = path.with_extension("toml.bak");
+        assert_eq!(fs::read_to_string(bak).unwrap(), "debounce_ms = [not valid toml");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn new_fields_default_for_old_configs_and_font_is_clamped() {
+        let cfg = AppConfig::from_toml_str("enabled = true\n").unwrap();
+        assert!(cfg.start_in_tray);
+        assert_eq!(cfg.editor_font_size, DEFAULT_EDITOR_FONT_SIZE);
+        let big = AppConfig::from_toml_str("editor_font_size = 99.0\n").unwrap();
+        assert_eq!(big.editor_font_size, MAX_EDITOR_FONT_SIZE);
     }
 }

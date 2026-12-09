@@ -1,9 +1,12 @@
 {
   "manifest_version": 3,
   "name": "BiLive — Google Translate Tab Bridge",
-  "version": "0.2.0",
+  "version": "0.2.3",
   "description": "Kết nối BiLive Desktop với tab https://translate.google.com đang mở để dịch song ngữ real-time không cần API Key.",
-  "permissions": ["tabs", "alarms", "scripting"],
+  "permissions": [
+    "alarms",
+    "scripting"
+  ],
   "host_permissions": [
     "http://127.0.0.1/*",
     "https://translate.google.com/*"
@@ -13,8 +16,12 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://translate.google.com/*"],
-      "js": ["content.js"],
+      "matches": [
+        "https://translate.google.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle"
     }
   ]

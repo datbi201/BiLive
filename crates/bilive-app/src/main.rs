@@ -1,9 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod secure;
 mod tray;
 mod ui;
 
-use bilive_core::config::AppConfig;
 use bilive_core::providers::google_web::GoogleWebBridge;
 use bilive_win32::{
     centered_pos_on_cursor_monitor, wake_and_focus_window, wake_for_close_offscreen,
@@ -25,18 +25,31 @@ fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
     0
 }
 
+fn app_icon() -> egui::IconData {
+    egui::IconData {
+        rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    }
+}
+
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt::init();
 
-    let config = AppConfig::load();
-    let initial_visible = !config.has_valid_credentials();
+    let config = secure::load_config();
+    // Mở cửa sổ khi khởi động nếu: chưa có key (cần vào Cài đặt) hoặc người dùng tắt
+    // "Chạy thẳng xuống system tray".
+    let initial_visible = !config.has_valid_credentials() || !config.start_in_tray;
     let enabled_flag = Arc::new(AtomicBool::new(config.enabled));
     let visible_flag = Arc::new(AtomicBool::new(initial_visible));
     let allow_quit = Arc::new(AtomicBool::new(false));
     let popup_size = Arc::new(Mutex::new((config.popup_width, config.popup_height)));
     let (trigger_tx, trigger_rx) = std::sync::mpsc::channel();
 
+    // Ứng dụng chỉ làm vài request mạng song song: 2 worker là đủ (mặc định = số nhân CPU).
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("bilive-rt")
         .enable_all()
         .build()
         .expect("Khởi tạo Tokio runtime thất bại");
@@ -60,6 +73,7 @@ fn main() -> eframe::Result<()> {
         .with_minimize_button(false)
         .with_maximize_button(false)
         .with_always_on_top()
+        .with_icon(app_icon())
         .with_visible(initial_visible);
 
     if !initial_visible {
@@ -110,6 +124,9 @@ fn main() -> eframe::Result<()> {
                         } else {
                             wake_and_focus_window(bilive_hwnd, None);
                         }
+                        tray_ctx.request_repaint();
+                    }
+                    NativeTrayAction::EnabledChanged => {
                         tray_ctx.request_repaint();
                     }
                     NativeTrayAction::Quit => {

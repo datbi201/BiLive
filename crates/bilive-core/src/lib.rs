@@ -1,6 +1,7 @@
 pub mod config;
 pub mod engine;
 pub mod formatter;
+pub mod http;
 pub mod providers;
 
 use serde::{Deserialize, Serialize};
