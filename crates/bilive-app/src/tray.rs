@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug, Clone)]
@@ -17,11 +17,6 @@ pub enum TrayAction {
 
 struct TrayController {
     _tray: TrayIcon,
-    id_open: MenuId,
-    id_settings: MenuId,
-    id_toggle: MenuId,
-    id_reset_size: MenuId,
-    id_quit: MenuId,
     toggle_item: MenuItem,
 }
 
@@ -193,11 +188,6 @@ pub fn init_tray(
 
     let controller = TrayController {
         _tray: tray,
-        id_open,
-        id_settings,
-        id_toggle,
-        id_reset_size,
-        id_quit,
         toggle_item,
     };
 
