@@ -3,32 +3,51 @@ pub mod gemini;
 pub mod ollama;
 pub mod openai;
 
-use crate::config::{ProviderConfig, ProviderKind};
+use crate::config::{AppConfig, ProviderKind};
 use crate::engine::TranslationProvider;
 use std::sync::Arc;
 
-pub fn build_provider(cfg: &ProviderConfig) -> Arc<dyn TranslationProvider> {
-    match cfg.kind {
+pub fn build_provider(cfg: &AppConfig) -> Arc<dyn TranslationProvider> {
+    let profile = cfg.active_profile();
+    match cfg.active_provider {
         ProviderKind::GeminiByok => Arc::new(gemini::GeminiProvider::new(
-            cfg.api_key.clone(),
-            if cfg.model.is_empty() { "gemini-2.5-flash".into() } else { cfg.model.clone() },
+            profile.api_key.clone(),
+            if profile.model.trim().is_empty() {
+                "gemini-2.5-flash".into()
+            } else {
+                profile.model.clone()
+            },
+            profile.endpoint.clone(),
         )),
         ProviderKind::OpenAiByok => Arc::new(openai::OpenAiProvider::new(
-            cfg.api_key.clone(),
-            if cfg.model.is_empty() { "gpt-4o-mini".into() } else { cfg.model.clone() },
-            if cfg.endpoint.is_empty() {
+            profile.api_key.clone(),
+            if profile.model.trim().is_empty() {
+                "gpt-4o-mini".into()
+            } else {
+                profile.model.clone()
+            },
+            if profile.endpoint.trim().is_empty() {
                 "https://api.openai.com/v1/chat/completions".into()
             } else {
-                cfg.endpoint.clone()
+                profile.endpoint.clone()
             },
         )),
         ProviderKind::DeepLByok => Arc::new(deepl::DeepLProvider::new(
-            cfg.api_key.clone(),
-            cfg.endpoint.clone(),
+            profile.api_key.clone(),
+            profile.endpoint.clone(),
+            cfg.deepl_english_variant.clone(),
         )),
         ProviderKind::OllamaLocal => Arc::new(ollama::OllamaProvider::new(
-            if cfg.endpoint.is_empty() { "http://127.0.0.1:11434".into() } else { cfg.endpoint.clone() },
-            if cfg.model.is_empty() { "qwen2.5:3b".into() } else { cfg.model.clone() },
+            if profile.endpoint.trim().is_empty() {
+                "http://127.0.0.1:11434".into()
+            } else {
+                profile.endpoint.clone()
+            },
+            if profile.model.trim().is_empty() {
+                "qwen2.5:3b".into()
+            } else {
+                profile.model.clone()
+            },
         )),
     }
 }

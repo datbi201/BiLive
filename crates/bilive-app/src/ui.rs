@@ -1,10 +1,10 @@
 use crate::tray::{TrayAction, TrayController};
 use bilive_core::config::{AppConfig, ProviderKind};
-use bilive_core::engine::TranslatorEngine;
+use bilive_core::engine::{TranslateRequest, TranslatorEngine};
 use bilive_core::formatter::format_bilingual;
 use bilive_core::providers::build_provider;
 use bilive_core::{OutputMode, TargetLanguage, Tone};
-use bilive_win32::{paste_into_target, TargetInputContext};
+use bilive_win32::{paste_into_target, show_and_focus_hwnd, TargetInputContext, WakeCallback};
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -22,32 +22,44 @@ pub struct BiLiveApp {
     trigger_rx: Receiver<TargetInputContext>,
     result_rx: Receiver<TranslationResultMsg>,
     result_tx: Sender<TranslationResultMsg>,
+    test_rx: Receiver<Result<String, String>>,
+    test_tx: Sender<Result<String, String>>,
     runtime: tokio::runtime::Handle,
     engine: Arc<tokio::sync::Mutex<TranslatorEngine>>,
     tray: Option<TrayController>,
+    bilive_hwnd: isize,
 
     visible: bool,
+    allow_quit: bool,
     show_settings: bool,
+    focus_vi_next_frame: bool,
     target_ctx: Option<TargetInputContext>,
     vi_text: String,
     translated_text: String,
     status_text: String,
+    test_status: String,
     dirty_since: Option<Instant>,
     request_seq: u64,
     manual_override: bool,
 }
 
 impl BiLiveApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         config: AppConfig,
         enabled_flag: Arc<AtomicBool>,
         trigger_rx: Receiver<TargetInputContext>,
         runtime: tokio::runtime::Handle,
+        wake: WakeCallback,
+        bilive_hwnd: isize,
+        initial_visible: bool,
     ) -> Self {
-        install_vietnamese_font(&cc.egui_ctx);
-        let tray = TrayController::new(config.enabled).ok();
+        install_multilingual_fonts(&cc.egui_ctx);
+        let tray = TrayController::new(config.enabled, wake).ok();
         let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let (test_tx, test_rx) = std::sync::mpsc::channel();
+        let show_settings = !config.has_valid_credentials();
 
         Self {
             config,
@@ -55,22 +67,52 @@ impl BiLiveApp {
             trigger_rx,
             result_rx,
             result_tx,
+            test_rx,
+            test_tx,
             runtime,
             engine: Arc::new(tokio::sync::Mutex::new(TranslatorEngine::new())),
             tray,
-            visible: true,
-            show_settings: false,
+            bilive_hwnd,
+            visible: initial_visible,
+            allow_quit: false,
+            show_settings,
+            focus_vi_next_frame: false,
             target_ctx: None,
             vi_text: String::new(),
             translated_text: String::new(),
             status_text: "Sẵn sàng (Ctrl+Shift+Click vào ô nhập liệu)".to_string(),
+            test_status: String::new(),
             dirty_since: None,
             request_seq: 0,
             manual_override: false,
         }
     }
 
-    fn trigger_translation(&mut self) {
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.visible = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        show_and_focus_hwnd(self.bilive_hwnd);
+    }
+
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        self.visible = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    fn clear_draft(&mut self) {
+        self.vi_text.clear();
+        self.translated_text.clear();
+        self.manual_override = false;
+        self.dirty_since = None;
+        self.status_text = "Đã xóa nháp".to_string();
+        let engine = self.engine.clone();
+        self.runtime.spawn(async move {
+            engine.lock().await.clear_session();
+        });
+    }
+
+    fn trigger_translation(&mut self, ctx: &egui::Context) {
         let input = self.vi_text.clone();
         if input.trim().is_empty() {
             self.translated_text.clear();
@@ -79,18 +121,20 @@ impl BiLiveApp {
         }
         self.request_seq += 1;
         let seq = self.request_seq;
-        let provider = build_provider(&self.config.provider);
+        let provider = build_provider(&self.config);
+        let provider_sig = self.config.active_signature();
         let engine = self.engine.clone();
         let tx = self.result_tx.clone();
         let lang = self.config.target_lang;
         let tone = self.config.tone;
+        let repaint_ctx = ctx.clone();
 
         self.status_text = format!("Đang dịch ({})...", provider.name());
 
         self.runtime.spawn(async move {
             let mut guard = engine.lock().await;
             let res = guard
-                .translate_incremental(&provider, &input, lang, tone)
+                .translate_incremental(&provider, &provider_sig, &input, lang, tone)
                 .await
                 .map(|o| {
                     let note = if !o.retranslated_indices.is_empty() {
@@ -102,7 +146,42 @@ impl BiLiveApp {
                 })
                 .map_err(|e| e.to_string());
             let _ = tx.send(TranslationResultMsg { seq, result: res });
+            repaint_ctx.request_repaint();
         });
+    }
+
+    fn trigger_connection_test(&mut self, ctx: &egui::Context) {
+        let provider = build_provider(&self.config);
+        let tx = self.test_tx.clone();
+        let lang = self.config.target_lang;
+        let tone = self.config.tone;
+        let repaint_ctx = ctx.clone();
+
+        self.test_status = format!("Đang kiểm tra {}...", provider.name());
+
+        self.runtime.spawn(async move {
+            let started = Instant::now();
+            let req = TranslateRequest {
+                text: "Xin chào".to_string(),
+                target_lang: lang,
+                tone,
+            };
+            let res = provider
+                .translate(&req)
+                .await
+                .map(|out| format!("OK ({} ms): {}", started.elapsed().as_millis(), out))
+                .map_err(|e| format!("Lỗi: {e}"));
+            let _ = tx.send(res);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn compute_popup_position(&self, target: &TargetInputContext) -> egui::Pos2 {
+        compute_popup_position_from_metrics(
+            target,
+            self.config.popup_width,
+            self.config.popup_height,
+        )
     }
 
     fn export_and_paste(&mut self, ctx: &egui::Context) {
@@ -116,25 +195,35 @@ impl BiLiveApp {
             return;
         }
         let hwnd = self.target_ctx.as_ref().map(|c| c.hwnd).unwrap_or(0);
-        self.visible = false;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.hide_window(ctx);
         match paste_into_target(hwnd, &combined) {
-            Ok(()) => self.status_text = "Đã xuất song ngữ ✓".to_string(),
-            Err(e) => self.status_text = format!("Lỗi dán: {e}"),
+            Ok(()) => {
+                self.clear_draft();
+                self.status_text = "Đã xuất song ngữ ✓".to_string();
+            }
+            Err(e) => {
+                self.show_window(ctx);
+                self.status_text = format!("Lỗi dán (giữ nguyên nháp): {e}");
+            }
         }
     }
 }
 
 impl eframe::App for BiLiveApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(60));
+        // 0. Intercept window close button (X) to hide to Tray instead of terminating
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_window(ctx);
+        }
 
         // 1. Handle System Tray right-click menu events
-        if let Some(action) = self.tray.as_ref().and_then(|t| t.poll_action()) {
+        while let Some(action) = self.tray.as_ref().and_then(|t| t.poll_action()) {
             match action {
                 TrayAction::ToggleEnabled => {
                     self.config.enabled = !self.config.enabled;
-                    self.enabled_flag.store(self.config.enabled, Ordering::Relaxed);
+                    self.enabled_flag
+                        .store(self.config.enabled, Ordering::Relaxed);
                     if let Some(t) = &self.tray {
                         t.set_enabled(self.config.enabled);
                     }
@@ -142,18 +231,19 @@ impl eframe::App for BiLiveApp {
                 }
                 TrayAction::OpenSettings => {
                     self.show_settings = true;
-                    self.visible = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.show_window(ctx);
                 }
                 TrayAction::ResetSize => {
                     self.config.popup_width = 480.0;
                     self.config.popup_height = 360.0;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(480.0, 360.0)));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        480.0, 360.0,
+                    )));
                     let _ = self.config.save();
                 }
                 TrayAction::Quit => {
                     let _ = self.config.save();
+                    self.allow_quit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -161,17 +251,15 @@ impl eframe::App for BiLiveApp {
 
         // 2. Handle Ctrl+Shift+Click trigger on verified input fields
         while let Ok(target) = self.trigger_rx.try_recv() {
-            let popup_h = self.config.popup_height;
-            let pos_x = (target.anchor_x as f32).max(16.0);
-            let pos_y = (target.anchor_y as f32 - popup_h - 14.0).max(24.0);
+            let pos = self.compute_popup_position(&target);
             self.target_ctx = Some(target);
-            self.visible = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(pos_x, pos_y)));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.show_settings = false;
+            self.focus_vi_next_frame = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            self.show_window(ctx);
         }
 
-        // 3. Receive async translation results (ignore stale seq)
+        // 3. Receive async translation & connection test results
         while let Ok(msg) = self.result_rx.try_recv() {
             if msg.seq == self.request_seq && !self.manual_override {
                 match msg.result {
@@ -185,30 +273,48 @@ impl eframe::App for BiLiveApp {
                 }
             }
         }
+        while let Ok(res) = self.test_rx.try_recv() {
+            self.test_status = match res {
+                Ok(msg) | Err(msg) => msg,
+            };
+        }
 
-        // 4. Debounce timer check
+        // 4. Debounce timer check (only repaint continuously while waiting on debounce)
         if let Some(since) = self.dirty_since {
-            if since.elapsed() >= Duration::from_millis(self.config.debounce_ms) {
+            let wait = Duration::from_millis(self.config.debounce_ms);
+            let elapsed = since.elapsed();
+            if elapsed >= wait {
                 self.dirty_since = None;
-                self.trigger_translation();
+                self.trigger_translation(ctx);
+            } else {
+                ctx.request_repaint_after(wait - elapsed);
             }
         }
 
-        // 5. Persist resized popup dimensions
-        let rect = ctx.screen_rect();
-        if (rect.width() - self.config.popup_width).abs() > 4.0
-            || (rect.height() - self.config.popup_height).abs() > 4.0
-        {
-            self.config.popup_width = rect.width().max(340.0);
-            self.config.popup_height = rect.height().max(260.0);
+        // 5. Persist resized popup dimensions only when visible
+        if self.visible {
+            let rect = ctx.screen_rect();
+            if rect.width() >= 200.0
+                && rect.height() >= 150.0
+                && ((rect.width() - self.config.popup_width).abs() > 4.0
+                    || (rect.height() - self.config.popup_height).abs() > 4.0)
+            {
+                self.config.popup_width = rect.width().max(340.0);
+                self.config.popup_height = rect.height().max(260.0);
+            }
         }
 
-        // Keyboard shortcuts: Esc closes popup, Ctrl+Enter exports result
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.visible = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        // 6. Consume Esc and Ctrl+Enter BEFORE TextEdit handles keys
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if self.show_settings {
+                self.show_settings = false;
+            } else {
+                self.hide_window(ctx);
+            }
         }
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
+        if !self.show_settings
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter))
+        {
             self.export_and_paste(ctx);
         }
 
@@ -227,13 +333,13 @@ impl eframe::App for BiLiveApp {
                     if ui.button("Cài đặt").clicked() {
                         self.show_settings = !self.show_settings;
                     }
-                    ui.label(self.config.provider.kind.label());
+                    ui.label(self.config.active_provider.label());
                 });
             });
             ui.separator();
 
             if self.show_settings {
-                self.render_settings(ui);
+                self.render_settings(ctx, ui);
                 return;
             }
 
@@ -247,10 +353,15 @@ impl eframe::App for BiLiveApp {
                 egui::TextEdit::multiline(&mut self.vi_text)
                     .hint_text("Gõ tiếng Việt tại đây..."),
             );
+            if self.focus_vi_next_frame {
+                vi_resp.request_focus();
+                self.focus_vi_next_frame = false;
+            }
             if vi_resp.changed() {
                 self.manual_override = false;
                 self.dirty_since = Some(Instant::now());
                 self.status_text = format!("Chờ ngừng gõ ({}ms)...", self.config.debounce_ms);
+                ctx.request_repaint_after(Duration::from_millis(self.config.debounce_ms));
             }
 
             ui.add_space(4.0);
@@ -274,17 +385,22 @@ impl eframe::App for BiLiveApp {
 
             ui.add_space(6.0);
 
-            // Footer: Step 3 (Language/Mode/Tone) + Step 5 (Export)
+            // Footer: Step 3 (Language/Mode/Tone) + Clear + Step 5 (Export)
             ui.horizontal(|ui| {
                 egui::ComboBox::from_id_salt("lang_combo")
                     .selected_text(self.config.target_lang.display_name())
                     .show_ui(ui, |ui| {
                         for &lang in TargetLanguage::ALL {
                             if ui
-                                .selectable_value(&mut self.config.target_lang, lang, lang.display_name())
+                                .selectable_value(
+                                    &mut self.config.target_lang,
+                                    lang,
+                                    lang.display_name(),
+                                )
                                 .changed()
                             {
-                                self.trigger_translation();
+                                self.manual_override = false;
+                                self.trigger_translation(ctx);
                             }
                         }
                     });
@@ -292,9 +408,21 @@ impl eframe::App for BiLiveApp {
                 egui::ComboBox::from_id_salt("mode_combo")
                     .selected_text(self.config.output_mode.label())
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.config.output_mode, OutputMode::ChatNewline, OutputMode::ChatNewline.label());
-                        ui.selectable_value(&mut self.config.output_mode, OutputMode::ChatSlash, OutputMode::ChatSlash.label());
-                        ui.selectable_value(&mut self.config.output_mode, OutputMode::EmailBlock, OutputMode::EmailBlock.label());
+                        ui.selectable_value(
+                            &mut self.config.output_mode,
+                            OutputMode::ChatNewline,
+                            OutputMode::ChatNewline.label(),
+                        );
+                        ui.selectable_value(
+                            &mut self.config.output_mode,
+                            OutputMode::ChatSlash,
+                            OutputMode::ChatSlash.label(),
+                        );
+                        ui.selectable_value(
+                            &mut self.config.output_mode,
+                            OutputMode::EmailBlock,
+                            OutputMode::EmailBlock.label(),
+                        );
                     });
 
                 if ui.button(self.config.tone.label()).clicked() {
@@ -302,12 +430,16 @@ impl eframe::App for BiLiveApp {
                         Tone::Casual => Tone::Formal,
                         Tone::Formal => Tone::Casual,
                     };
-                    self.trigger_translation();
+                    self.manual_override = false;
+                    self.trigger_translation(ctx);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Xuất kết quả (Ctrl+Enter)").clicked() {
                         self.export_and_paste(ctx);
+                    }
+                    if ui.button("Xóa").clicked() {
+                        self.clear_draft();
                     }
                 });
             });
@@ -316,38 +448,69 @@ impl eframe::App for BiLiveApp {
 }
 
 impl BiLiveApp {
-    fn render_settings(&mut self, ui: &mut egui::Ui) {
+    fn render_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         ui.heading("Cài đặt lõi dịch (BYOK / Local)");
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
             ui.label("Động cơ dịch:");
             egui::ComboBox::from_id_salt("provider_kind")
-                .selected_text(self.config.provider.kind.label())
+                .selected_text(self.config.active_provider.label())
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.config.provider.kind, ProviderKind::GeminiByok, ProviderKind::GeminiByok.label());
-                    ui.selectable_value(&mut self.config.provider.kind, ProviderKind::OpenAiByok, ProviderKind::OpenAiByok.label());
-                    ui.selectable_value(&mut self.config.provider.kind, ProviderKind::DeepLByok, ProviderKind::DeepLByok.label());
-                    ui.selectable_value(&mut self.config.provider.kind, ProviderKind::OllamaLocal, ProviderKind::OllamaLocal.label());
+                    for &kind in ProviderKind::ALL {
+                        if ui
+                            .selectable_value(&mut self.config.active_provider, kind, kind.label())
+                            .changed()
+                        {
+                            self.test_status.clear();
+                        }
+                    }
                 });
         });
 
-        if self.config.provider.kind != ProviderKind::OllamaLocal {
+        let active_kind = self.config.active_provider;
+        {
+            let profile = self.config.active_profile_mut();
+
+            if active_kind.requires_api_key() {
+                ui.horizontal(|ui| {
+                    ui.label("API Key:");
+                    ui.add(egui::TextEdit::singleline(&mut profile.api_key).password(true));
+                });
+            }
+
+            if active_kind != ProviderKind::DeepLByok {
+                ui.horizontal(|ui| {
+                    ui.label("Model:");
+                    ui.text_edit_singleline(&mut profile.model);
+                });
+            }
+
             ui.horizontal(|ui| {
-                ui.label("API Key:");
-                ui.add(egui::TextEdit::singleline(&mut self.config.provider.api_key).password(true));
+                ui.label("Endpoint:");
+                ui.text_edit_singleline(&mut profile.endpoint);
             });
         }
 
-        ui.horizontal(|ui| {
-            ui.label("Model:");
-            ui.text_edit_singleline(&mut self.config.provider.model);
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Endpoint:");
-            ui.text_edit_singleline(&mut self.config.provider.endpoint);
-        });
+        if active_kind == ProviderKind::DeepLByok {
+            ui.horizontal(|ui| {
+                ui.label("DeepL EN:");
+                egui::ComboBox::from_id_salt("deepl_en_variant")
+                    .selected_text(&self.config.deepl_english_variant)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.config.deepl_english_variant,
+                            "EN-US".to_string(),
+                            "EN-US (American)",
+                        );
+                        ui.selectable_value(
+                            &mut self.config.deepl_english_variant,
+                            "EN-GB".to_string(),
+                            "EN-GB (British)",
+                        );
+                    });
+            });
+        }
 
         ui.horizontal(|ui| {
             ui.label("Debounce (ms):");
@@ -359,27 +522,132 @@ impl BiLiveApp {
             if ui.button("Lưu & Quay lại").clicked() {
                 let _ = self.config.save();
                 self.show_settings = false;
+                if !self.vi_text.trim().is_empty() {
+                    self.manual_override = false;
+                    self.trigger_translation(ctx);
+                }
+            }
+            if ui.button("Kiểm tra kết nối (Test API)").clicked() {
+                self.trigger_connection_test(ctx);
             }
         });
+
+        if !self.test_status.is_empty() {
+            ui.add_space(4.0);
+            ui.small(&self.test_status);
+        }
     }
 }
 
-fn install_vietnamese_font(ctx: &egui::Context) {
+fn install_multilingual_fonts(ctx: &egui::Context) {
     let candidates = [
-        "C:\\Windows\\Fonts\\segoeui.ttf",
-        "C:\\Windows\\Fonts\\arial.ttf",
+        ("vietnamese_ui", "C:\\Windows\\Fonts\\segoeui.ttf"),
+        ("vietnamese_fallback", "C:\\Windows\\Fonts\\arial.ttf"),
+        ("cjk_ja_meiryo", "C:\\Windows\\Fonts\\meiryo.ttc"),
+        ("cjk_ja_yugoth", "C:\\Windows\\Fonts\\YuGothR.ttc"),
+        ("cjk_ja_msgothic", "C:\\Windows\\Fonts\\msgothic.ttc"),
+        ("cjk_ko_malgun", "C:\\Windows\\Fonts\\malgun.ttf"),
+        ("cjk_zh_msyh", "C:\\Windows\\Fonts\\msyh.ttc"),
+        ("cjk_zh_simsun", "C:\\Windows\\Fonts\\simsun.ttc"),
     ];
-    for path in candidates {
+
+    let mut fonts = egui::FontDefinitions::default();
+    let mut loaded_names = Vec::new();
+
+    for (name, path) in candidates {
         if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert("vietnamese_ui".to_owned(), egui::FontData::from_owned(bytes));
             fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "vietnamese_ui".to_owned());
-            ctx.set_fonts(fonts);
-            break;
+                .font_data
+                .insert(name.to_owned(), egui::FontData::from_owned(bytes));
+            loaded_names.push(name.to_owned());
         }
+    }
+
+    if !loaded_names.is_empty() {
+        let family = fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default();
+        for (idx, name) in loaded_names.into_iter().enumerate() {
+            family.insert(idx, name);
+        }
+        ctx.set_fonts(fonts);
+    }
+}
+
+fn compute_popup_position_from_metrics(
+    target: &TargetInputContext,
+    popup_w: f32,
+    popup_h: f32,
+) -> egui::Pos2 {
+    let scale = (target.monitor_dpi.max(96) as f32) / 96.0;
+    let work_l = target.work_left as f32 / scale;
+    let work_t = target.work_top as f32 / scale;
+    let work_r = target.work_right as f32 / scale;
+    let work_b = target.work_bottom as f32 / scale;
+
+    let anchor_l = target.anchor_left as f32 / scale;
+    let anchor_t = target.anchor_top as f32 / scale;
+    let anchor_b = target.anchor_bottom as f32 / scale;
+
+    let margin = 8.0;
+
+    let mut pos_y = anchor_t - popup_h - 14.0;
+    if pos_y < work_t + margin {
+        pos_y = anchor_b + 10.0;
+    }
+
+    let max_x = (work_r - popup_w - margin).max(work_l + margin);
+    let max_y = (work_b - popup_h - margin).max(work_t + margin);
+    let pos_x = anchor_l.clamp(work_l + margin, max_x);
+    let clamped_y = pos_y.clamp(work_t + margin, max_y);
+
+    egui::pos2(pos_x, clamped_y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flips_below_when_near_top_and_handles_dpi() {
+        let target = TargetInputContext {
+            hwnd: 1,
+            anchor_left: 300,
+            anchor_top: 120,
+            anchor_right: 900,
+            anchor_bottom: 180,
+            work_left: 0,
+            work_top: 0,
+            work_right: 2880,
+            work_bottom: 1620,
+            monitor_dpi: 144, // 150% scaling -> logical 1920x1080
+            control_name: "Subject".to_string(),
+        };
+        let pos = compute_popup_position_from_metrics(&target, 480.0, 360.0);
+        // anchor_top logical = 80 -> 80 - 360 - 14 < 8, so flip below anchor_bottom logical = 120 + 10 = 130
+        assert!((pos.x - 200.0).abs() < 0.01);
+        assert!((pos.y - 130.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn clamps_on_negative_secondary_monitor() {
+        let target = TargetInputContext {
+            hwnd: 1,
+            anchor_left: -200,
+            anchor_top: 800,
+            anchor_right: -10,
+            anchor_bottom: 840,
+            work_left: -1920,
+            work_top: 0,
+            work_right: 0,
+            work_bottom: 1040,
+            monitor_dpi: 96,
+            control_name: "Chat".to_string(),
+        };
+        let pos = compute_popup_position_from_metrics(&target, 480.0, 360.0);
+        // Clamped within [-1912, -488]
+        assert!((pos.x - (-488.0)).abs() < 0.01);
+        assert!((pos.y - 426.0).abs() < 0.01);
     }
 }

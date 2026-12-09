@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProviderKind {
     GeminiByok,
     OpenAiByok,
@@ -14,6 +14,13 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    pub const ALL: &'static [ProviderKind] = &[
+        ProviderKind::GeminiByok,
+        ProviderKind::OpenAiByok,
+        ProviderKind::DeepLByok,
+        ProviderKind::OllamaLocal,
+    ];
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::GeminiByok => "BYOK: Gemini Flash",
@@ -22,28 +29,110 @@ impl ProviderKind {
             Self::OllamaLocal => "Local: Ollama (Offline)",
         }
     }
+
+    pub fn requires_api_key(&self) -> bool {
+        !matches!(self, Self::OllamaLocal)
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProviderConfig {
-    pub kind: ProviderKind,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderProfile {
+    #[serde(default)]
     pub api_key: String,
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
     pub endpoint: String,
 }
 
-impl Default for ProviderConfig {
-    fn default() -> Self {
-        Self {
-            kind: ProviderKind::GeminiByok,
-            api_key: String::new(),
-            model: "gemini-2.5-flash".to_string(),
-            endpoint: "http://127.0.0.1:11434".to_string(),
+impl ProviderProfile {
+    pub fn default_for(kind: ProviderKind) -> Self {
+        match kind {
+            ProviderKind::GeminiByok => Self {
+                api_key: String::new(),
+                model: "gemini-2.5-flash".to_string(),
+                endpoint: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            },
+            ProviderKind::OpenAiByok => Self {
+                api_key: String::new(),
+                model: "gpt-4o-mini".to_string(),
+                endpoint: "https://api.openai.com/v1/chat/completions".to_string(),
+            },
+            ProviderKind::DeepLByok => Self {
+                api_key: String::new(),
+                model: "EN-US".to_string(),
+                endpoint: String::new(),
+            },
+            ProviderKind::OllamaLocal => Self {
+                api_key: String::new(),
+                model: "qwen2.5:3b".to_string(),
+                endpoint: "http://127.0.0.1:11434".to_string(),
+            },
         }
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderProfiles {
+    pub gemini: ProviderProfile,
+    pub openai: ProviderProfile,
+    pub deepl: ProviderProfile,
+    pub ollama: ProviderProfile,
+}
+
+impl Default for ProviderProfiles {
+    fn default() -> Self {
+        Self {
+            gemini: ProviderProfile::default_for(ProviderKind::GeminiByok),
+            openai: ProviderProfile::default_for(ProviderKind::OpenAiByok),
+            deepl: ProviderProfile::default_for(ProviderKind::DeepLByok),
+            ollama: ProviderProfile::default_for(ProviderKind::OllamaLocal),
+        }
+    }
+}
+
+impl ProviderProfiles {
+    pub fn get(&self, kind: ProviderKind) -> &ProviderProfile {
+        match kind {
+            ProviderKind::GeminiByok => &self.gemini,
+            ProviderKind::OpenAiByok => &self.openai,
+            ProviderKind::DeepLByok => &self.deepl,
+            ProviderKind::OllamaLocal => &self.ollama,
+        }
+    }
+
+    pub fn get_mut(&mut self, kind: ProviderKind) -> &mut ProviderProfile {
+        match kind {
+            ProviderKind::GeminiByok => &mut self.gemini,
+            ProviderKind::OpenAiByok => &mut self.openai,
+            ProviderKind::DeepLByok => &mut self.deepl,
+            ProviderKind::OllamaLocal => &mut self.ollama,
+        }
+    }
+}
+
+/// Legacy single-provider config structure from MVP v0.1.0 for migration compatibility.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyProviderConfig {
+    pub kind: ProviderKind,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub endpoint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProviderSignature {
+    pub kind: ProviderKind,
+    pub model: String,
+    pub endpoint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub enabled: bool,
     pub debounce_ms: u64,
@@ -52,7 +141,12 @@ pub struct AppConfig {
     pub output_mode: OutputMode,
     pub popup_width: f32,
     pub popup_height: f32,
-    pub provider: ProviderConfig,
+    pub active_provider: ProviderKind,
+    pub deepl_english_variant: String,
+    pub profiles: ProviderProfiles,
+    /// Optional legacy field from v0.1.0; migrated automatically when loaded.
+    #[serde(skip_serializing)]
+    pub provider: Option<LegacyProviderConfig>,
 }
 
 impl Default for AppConfig {
@@ -65,7 +159,10 @@ impl Default for AppConfig {
             output_mode: OutputMode::ChatNewline,
             popup_width: 480.0,
             popup_height: 360.0,
-            provider: ProviderConfig::default(),
+            active_provider: ProviderKind::GeminiByok,
+            deepl_english_variant: "EN-US".to_string(),
+            profiles: ProviderProfiles::default(),
+            provider: None,
         }
     }
 }
@@ -79,10 +176,64 @@ impl AppConfig {
         }
     }
 
+    pub fn from_toml_str(raw: &str) -> Result<Self> {
+        let mut cfg = toml::from_str::<Self>(raw)?;
+        cfg.migrate_legacy_if_needed();
+        Ok(cfg)
+    }
+
+    fn migrate_legacy_if_needed(&mut self) {
+        if let Some(legacy) = self.provider.take() {
+            self.active_provider = legacy.kind;
+            let target = self.profiles.get_mut(legacy.kind);
+            if !legacy.api_key.trim().is_empty() {
+                target.api_key = legacy.api_key;
+            }
+            if !legacy.model.trim().is_empty() {
+                target.model = legacy.model;
+            }
+            if !legacy.endpoint.trim().is_empty() {
+                target.endpoint = legacy.endpoint;
+            }
+        }
+        if self.deepl_english_variant != "EN-GB" {
+            self.deepl_english_variant = "EN-US".to_string();
+        }
+    }
+
+    pub fn active_profile(&self) -> &ProviderProfile {
+        self.profiles.get(self.active_provider)
+    }
+
+    pub fn active_profile_mut(&mut self) -> &mut ProviderProfile {
+        self.profiles.get_mut(self.active_provider)
+    }
+
+    pub fn active_signature(&self) -> ProviderSignature {
+        let profile = self.active_profile();
+        let model = if self.active_provider == ProviderKind::DeepLByok {
+            self.deepl_english_variant.clone()
+        } else {
+            profile.model.clone()
+        };
+        ProviderSignature {
+            kind: self.active_provider,
+            model,
+            endpoint: profile.endpoint.clone(),
+        }
+    }
+
+    pub fn has_valid_credentials(&self) -> bool {
+        if !self.active_provider.requires_api_key() {
+            return true;
+        }
+        !self.active_profile().api_key.trim().is_empty()
+    }
+
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = toml::from_str::<Self>(&raw) {
+            if let Ok(cfg) = Self::from_toml_str(&raw) {
                 return cfg;
             }
         }
@@ -97,5 +248,48 @@ impl AppConfig {
         let raw = toml::to_string_pretty(self)?;
         fs::write(path, raw)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_provider_preserves_independent_profiles() {
+        let mut cfg = AppConfig::default();
+        cfg.active_profile_mut().api_key = "gem-key".to_string();
+
+        cfg.active_provider = ProviderKind::OpenAiByok;
+        assert_eq!(cfg.active_profile().model, "gpt-4o-mini");
+        assert!(cfg.active_profile().api_key.is_empty());
+
+        cfg.active_provider = ProviderKind::GeminiByok;
+        assert_eq!(cfg.active_profile().api_key, "gem-key");
+        assert_eq!(cfg.active_profile().model, "gemini-2.5-flash");
+    }
+
+    #[test]
+    fn migrates_legacy_v0_1_0_config_cleanly() {
+        let legacy_toml = r#"
+enabled = true
+debounce_ms = 350
+target_lang = "English"
+tone = "Casual"
+output_mode = "ChatNewline"
+popup_width = 480.0
+popup_height = 360.0
+
+[provider]
+kind = "OpenAiByok"
+api_key = "sk-test"
+model = "gpt-4.1-mini"
+endpoint = "https://api.openai.com/v1/chat/completions"
+"#;
+        let cfg = AppConfig::from_toml_str(legacy_toml).unwrap();
+        assert_eq!(cfg.active_provider, ProviderKind::OpenAiByok);
+        assert_eq!(cfg.profiles.openai.api_key, "sk-test");
+        assert_eq!(cfg.profiles.openai.model, "gpt-4.1-mini");
+        assert_eq!(cfg.profiles.gemini.model, "gemini-2.5-flash");
     }
 }

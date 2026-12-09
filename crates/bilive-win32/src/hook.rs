@@ -1,5 +1,5 @@
 use crate::uia::inspect_input_at_point;
-use crate::TargetInputContext;
+use crate::{TargetInputContext, WakeCallback};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
@@ -30,17 +30,24 @@ unsafe extern "system" fn low_level_mouse_proc(code: i32, wparam: WPARAM, lparam
             }
         }
     }
+    // Always forward click so the target control receives focus and caret placement.
     CallNextHookEx(None, code, wparam, lparam)
 }
 
-pub fn spawn_hook_thread(enabled: Arc<AtomicBool>, out_tx: Sender<TargetInputContext>) {
+pub fn spawn_hook_thread(
+    enabled: Arc<AtomicBool>,
+    out_tx: Sender<TargetInputContext>,
+    wake: WakeCallback,
+) {
     let (click_tx, click_rx) = std::sync::mpsc::channel::<(i32, i32)>();
 
-    // Separate worker thread runs UI Automation inspection so WH_MOUSE_LL never blocks OS input.
+    // Separate STA worker thread runs UI Automation inspection so WH_MOUSE_LL never blocks OS input.
     std::thread::spawn(move || {
         while let Ok((x, y)) = click_rx.recv() {
             if let Some(ctx) = inspect_input_at_point(x, y) {
-                let _ = out_tx.send(ctx);
+                if out_tx.send(ctx).is_ok() {
+                    wake();
+                }
             }
         }
     });
@@ -53,7 +60,7 @@ pub fn spawn_hook_thread(enabled: Arc<AtomicBool>, out_tx: Sender<TargetInputCon
             return;
         };
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

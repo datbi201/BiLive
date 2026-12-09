@@ -7,6 +7,7 @@ edition.workspace = true
 bilive-core = { path = "../bilive-core" }
 bilive-win32 = { path = "../bilive-win32" }
 eframe = "0.29"
+raw-window-handle = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 tray-icon = "0.19"
 tracing = "0.1"

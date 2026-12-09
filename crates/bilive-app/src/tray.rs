@@ -1,8 +1,11 @@
+use bilive_win32::WakeCallback;
+use std::sync::mpsc::{self, Receiver};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 pub struct TrayController {
     _tray: TrayIcon,
+    menu_rx: Receiver<MenuEvent>,
     pub id_toggle: MenuId,
     pub id_settings: MenuId,
     pub id_reset_size: MenuId,
@@ -18,7 +21,11 @@ pub enum TrayAction {
 }
 
 fn build_rgba_icon(enabled: bool) -> Icon {
-    let (r, g, b) = if enabled { (16u8, 185u8, 129u8) } else { (100u8, 116u8, 139u8) };
+    let (r, g, b) = if enabled {
+        (16u8, 185u8, 129u8)
+    } else {
+        (100u8, 116u8, 139u8)
+    };
     let mut rgba = Vec::with_capacity(32 * 32 * 4);
     for y in 0..32i32 {
         for x in 0..32i32 {
@@ -36,9 +43,13 @@ fn build_rgba_icon(enabled: bool) -> Icon {
 }
 
 impl TrayController {
-    pub fn new(enabled: bool) -> Result<Self, String> {
+    pub fn new(enabled: bool, wake: WakeCallback) -> Result<Self, String> {
         let menu = Menu::new();
-        let toggle_label = if enabled { "Tạm tắt (Disable)" } else { "Kích hoạt lại (Enable)" };
+        let toggle_label = if enabled {
+            "Tạm tắt (Disable)"
+        } else {
+            "Kích hoạt lại (Enable)"
+        };
         let toggle_item = MenuItem::new(toggle_label, true, None);
         let settings_item = MenuItem::new("Cài đặt lõi dịch (BYOK / Local)...", true, None);
         let reset_item = MenuItem::new("Đặt lại kích thước cửa sổ", true, None);
@@ -52,8 +63,16 @@ impl TrayController {
         menu.append(&toggle_item).map_err(|e| e.to_string())?;
         menu.append(&settings_item).map_err(|e| e.to_string())?;
         menu.append(&reset_item).map_err(|e| e.to_string())?;
-        menu.append(&PredefinedMenuItem::separator()).map_err(|e| e.to_string())?;
+        menu.append(&PredefinedMenuItem::separator())
+            .map_err(|e| e.to_string())?;
         menu.append(&quit_item).map_err(|e| e.to_string())?;
+
+        let (menu_tx, menu_rx) = mpsc::channel();
+        MenuEvent::set_event_handler(Some(move |event| {
+            if menu_tx.send(event).is_ok() {
+                wake();
+            }
+        }));
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -64,6 +83,7 @@ impl TrayController {
 
         Ok(Self {
             _tray: tray,
+            menu_rx,
             id_toggle,
             id_settings,
             id_reset_size,
@@ -73,13 +93,17 @@ impl TrayController {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        let label = if enabled { "Tạm tắt (Disable)" } else { "Kích hoạt lại (Enable)" };
+        let label = if enabled {
+            "Tạm tắt (Disable)"
+        } else {
+            "Kích hoạt lại (Enable)"
+        };
         self.toggle_item.set_text(label);
         let _ = self._tray.set_icon(Some(build_rgba_icon(enabled)));
     }
 
     pub fn poll_action(&self) -> Option<TrayAction> {
-        if let Ok(event) = MenuEvent::receiver().try_recv() {
+        if let Ok(event) = self.menu_rx.try_recv() {
             if event.id == self.id_toggle {
                 return Some(TrayAction::ToggleEnabled);
             }

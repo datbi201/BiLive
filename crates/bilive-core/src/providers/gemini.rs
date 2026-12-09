@@ -8,14 +8,21 @@ pub struct GeminiProvider {
     client: Client,
     api_key: String,
     model: String,
+    endpoint: String,
 }
 
 impl GeminiProvider {
-    pub fn new(api_key: String, model: String) -> Self {
+    pub fn new(api_key: String, model: String, endpoint: String) -> Self {
+        let ep = if endpoint.trim().is_empty() {
+            "https://generativelanguage.googleapis.com/v1beta".to_string()
+        } else {
+            endpoint.trim_end_matches('/').to_string()
+        };
         Self {
             client: Client::new(),
             api_key,
             model,
+            endpoint: ep,
         }
     }
 }
@@ -30,10 +37,7 @@ impl TranslationProvider for GeminiProvider {
         if self.api_key.trim().is_empty() {
             return Err(anyhow!("Chưa nhập Gemini API Key trong Cài đặt lõi dịch."));
         }
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            self.model, self.api_key.trim()
-        );
+        let url = format!("{}/models/{}:generateContent", self.endpoint, self.model);
         let prompt = format!(
             "Translate the following Vietnamese text into {} using a {}. Return ONLY the translated text with no quotes or explanations:\n\n{}",
             req.target_lang.prompt_name(),
@@ -47,6 +51,7 @@ impl TranslationProvider for GeminiProvider {
         let resp: serde_json::Value = self
             .client
             .post(url)
+            .header("x-goog-api-key", self.api_key.trim())
             .json(&body)
             .send()
             .await?
