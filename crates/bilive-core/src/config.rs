@@ -236,6 +236,10 @@ pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 15.0;
 pub const MIN_EDITOR_FONT_SIZE: f32 = 10.0;
 pub const MAX_EDITOR_FONT_SIZE: f32 = 32.0;
 
+pub const DEFAULT_EDITOR_SPLIT_RATIO: f32 = 0.5;
+pub const MIN_EDITOR_SPLIT_RATIO: f32 = 0.18;
+pub const MAX_EDITOR_SPLIT_RATIO: f32 = 0.82;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -255,6 +259,8 @@ pub struct AppConfig {
     pub start_in_tray: bool,
     /// Cỡ chữ (pt logic) của 2 ô soạn thảo chính, chỉnh bằng nút +/−.
     pub editor_font_size: f32,
+    /// Tỉ lệ chiều cao giữa ô nhập tiếng Việt và ô bản dịch (kéo cạnh ở giữa để chỉnh).
+    pub editor_split_ratio: f32,
     /// Optional legacy field from v0.1.0; migrated automatically when loaded.
     #[serde(skip_serializing)]
     pub provider: Option<LegacyProviderConfig>,
@@ -276,6 +282,7 @@ impl Default for AppConfig {
             profiles: ProviderProfiles::default(),
             start_in_tray: true,
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
+            editor_split_ratio: DEFAULT_EDITOR_SPLIT_RATIO,
             provider: None,
         }
     }
@@ -319,6 +326,12 @@ impl AppConfig {
         self.editor_font_size = self
             .editor_font_size
             .clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
+        if !self.editor_split_ratio.is_finite() {
+            self.editor_split_ratio = DEFAULT_EDITOR_SPLIT_RATIO;
+        }
+        self.editor_split_ratio = self
+            .editor_split_ratio
+            .clamp(MIN_EDITOR_SPLIT_RATIO, MAX_EDITOR_SPLIT_RATIO);
     }
 
     pub fn active_profile(&self) -> &ProviderProfile {
@@ -526,5 +539,8 @@ endpoint = "https://api.openai.com/v1/chat/completions"
         assert_eq!(cfg.editor_font_size, DEFAULT_EDITOR_FONT_SIZE);
         let big = AppConfig::from_toml_str("editor_font_size = 99.0\n").unwrap();
         assert_eq!(big.editor_font_size, MAX_EDITOR_FONT_SIZE);
+        assert_eq!(big.editor_split_ratio, DEFAULT_EDITOR_SPLIT_RATIO);
+        let split = AppConfig::from_toml_str("editor_split_ratio = 0.99\n").unwrap();
+        assert_eq!(split.editor_split_ratio, MAX_EDITOR_SPLIT_RATIO);
     }
 }

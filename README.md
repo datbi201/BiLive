@@ -1,4 +1,4 @@
-# BiLive v0.2.5
+# BiLive v0.2.6
 
 <img src="crates/bilive-app/assets/icon_256.png" width="96" align="right" alt="BiLive icon">
 
@@ -12,11 +12,11 @@
   - **Kích đúp**: mở cửa sổ soạn thảo.
   - **Chuột phải**: menu Cài đặt, Đặt lại kích thước, Thoát.
 - **Khởi động:** trong Cài đặt có **Chạy cùng Windows** và **Chạy thẳng xuống system tray**.
-- **Cỡ chữ 2 ô soạn thảo:** nút **− / +** (hoặc `Ctrl + −` / `Ctrl + =`), ghi nhớ giữa các lần mở.
+- **Cỡ chữ & Khung soạn thảo linh hoạt:** nút **− / +** (hoặc `Ctrl + −` / `Ctrl + =`) chỉnh cỡ chữ; chiều cao 2 ô nhập/dịch tự động mở rộng theo độ dài văn bản và có thanh kéo ở giữa để chia tỉ lệ chiều cao theo ý muốn (nhấp đúp để cân bằng 50/50).
+- **Lịch sử nhập liệu (`Ctrl+H` / nút Lịch sử):** tự động lưu cặp văn bản gốc và bản dịch vào `history.json`, hỗ trợ tìm kiếm, nạp lại vào khung soạn thảo hoặc copy nhanh.
+- **Giao diện trực quan:** nút **Cài đặt** dùng icon bánh răng; hiển thị logo hãng dịch vụ đang dùng ngay cạnh nút Cài đặt (Google Translate, Gemini, OpenAI / NVIDIA NIM / Groq / OpenRouter, DeepL, Ollama).
 - **Lõi dịch (`bilive-core`):** Gemini, OpenAI/OpenAI-compatible (OpenRouter, Groq, NVIDIA NIM), DeepL, Ollama offline, tab Google Translate qua extension. Có debounce, cache theo câu, hủy yêu cầu cũ khi gõ tiếp, dịch theo lô (DeepL, Google Translate), timeout và thử lại.
-- **Xuất song ngữ `Ctrl + Enter`:** ghép tiếng Việt + bản dịch, dán vào đúng cửa sổ đích.
-  - Clipboard cũ được sao lưu đủ mọi định dạng (chữ, ảnh, file) và khôi phục sau khi dán.
-  - Nội dung tạm không lọt vào Lịch sử clipboard (Win+V).
+- **Xuất song ngữ `Ctrl + Enter`:** ghép tiếng Việt + bản dịch, dán vào đúng cửa sổ đích và giữ nguyên kết quả đã xuất trong Clipboard để tiện dán lại khi cần.
   - Tick **Gồm văn bản gốc** để xuất cả tiếng Việt + bản dịch; bỏ tick để chỉ xuất bản dịch.
 - **Văn phong Thân mật / Lịch sự:** chỉ có tác dụng với Gemini, OpenAI/compatible và Ollama (gửi kèm trong prompt). Google Translate (tab web) và DeepL chỉ nhận văn bản + ngôn ngữ đích nên nút này tự ẩn đi.
 

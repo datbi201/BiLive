@@ -111,6 +111,32 @@ pub fn paste_into_target(hwnd: isize, text: &str) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
+pub fn copy_to_clipboard(_text: &str) -> Result<(), String> {
+    Err("Clipboard chỉ hỗ trợ trên Windows.".to_string())
+}
+
+#[cfg(windows)]
+pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    paste::copy_text_to_clipboard(text)
+}
+
+#[cfg(not(windows))]
+pub fn local_time_label() -> String {
+    String::new()
+}
+
+#[cfg(windows)]
+pub fn local_time_label() -> String {
+    unsafe {
+        let st = windows::Win32::System::SystemInformation::GetLocalTime();
+        format!(
+            "{:02}:{:02} {:02}/{:02}",
+            st.wHour, st.wMinute, st.wDay, st.wMonth
+        )
+    }
+}
+
+#[cfg(not(windows))]
 pub fn wake_and_focus_window(_hwnd: isize, _pos_phys: Option<(i32, i32)>) {}
 
 #[cfg(windows)]

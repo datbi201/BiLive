@@ -1,6 +1,7 @@
 pub mod config;
 pub mod engine;
 pub mod formatter;
+pub mod history;
 pub mod http;
 pub mod providers;
 
