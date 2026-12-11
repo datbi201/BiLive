@@ -1,5 +1,10 @@
 use crate::icons::{make_image, AppIcons};
 use crate::secure::save_config;
+use crate::theme::{
+    apply_modern_theme, draw_rewrite_wand_icon, editor_card_frame, primary_button,
+    section_card_frame, status_color, ACCENT, BG_SUBTLE, BORDER_INPUT, REWRITE_ACCENT,
+    REWRITE_SOFT, TEXT_MUTED, TEXT_SECONDARY,
+};
 use crate::tray::{NativeTrayAction, TrayHandle};
 use bilive_core::config::{
     detect_provider_from_key, AppConfig, ProviderKind, DEFAULT_EDITOR_SPLIT_RATIO,
@@ -26,11 +31,16 @@ use std::time::{Duration, Instant};
 
 const MIN_EDITOR_BOX_H: f32 = 68.0;
 const MAX_EDITOR_AUTO_BOX_H: f32 = 380.0;
-const WINDOW_CHROME_H: f32 = 122.0;
+const WINDOW_CHROME_H: f32 = 140.0;
 
 pub struct TranslationResultMsg {
     pub seq: u64,
     pub result: Result<(String, String), String>,
+}
+
+pub struct RewriteResultMsg {
+    pub seq: u64,
+    pub result: Result<String, String>,
 }
 
 pub struct ModelsResultMsg {
@@ -49,6 +59,8 @@ pub struct BiLiveApp {
     tray_handle: Arc<TrayHandle>,
     result_rx: Receiver<TranslationResultMsg>,
     result_tx: Sender<TranslationResultMsg>,
+    rewrite_rx: Receiver<RewriteResultMsg>,
+    rewrite_tx: Sender<RewriteResultMsg>,
     test_rx: Receiver<Result<String, String>>,
     test_tx: Sender<Result<String, String>>,
     models_rx: Receiver<ModelsResultMsg>,
@@ -85,9 +97,14 @@ pub struct BiLiveApp {
     discovered_models: HashMap<ProviderKind, Vec<String>>,
     dirty_since: Option<Instant>,
     request_seq: u64,
+    rewrite_seq: u64,
+    rewrite_in_flight: bool,
     /// Task dịch đang chạy; bị hủy ngay khi có yêu cầu mới/xóa nháp để không xếp hàng các
     /// yêu cầu cũ (trước đây chúng vẫn chạy hết và giữ khóa engine).
     translation_task: Option<tokio::task::AbortHandle>,
+    rewrite_task: Option<tokio::task::AbortHandle>,
+    vi_focused: bool,
+    tr_focused: bool,
     manual_override: bool,
     autostart_enabled: bool,
     startup_status: String,
@@ -115,11 +132,13 @@ impl BiLiveApp {
     ) -> Self {
         let fonts = base_fonts();
         cc.egui_ctx.set_fonts(fonts.clone());
+        apply_modern_theme(&cc.egui_ctx);
         // Ctrl +/− dùng để phóng chữ 2 ô soạn thảo, không phóng cả giao diện như mặc định của egui.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let icons = AppIcons::load(&cc.egui_ctx);
         let history = TranslationHistory::load();
         let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let (rewrite_tx, rewrite_rx) = std::sync::mpsc::channel();
         let (test_tx, test_rx) = std::sync::mpsc::channel();
         let (models_tx, models_rx) = std::sync::mpsc::channel();
         let (bridge_status_tx, bridge_status_rx) = std::sync::mpsc::channel();
@@ -137,6 +156,8 @@ impl BiLiveApp {
             tray_handle,
             result_rx,
             result_tx,
+            rewrite_rx,
+            rewrite_tx,
             test_rx,
             test_tx,
             models_rx,
@@ -171,7 +192,12 @@ impl BiLiveApp {
             discovered_models: HashMap::new(),
             dirty_since: None,
             request_seq: 0,
+            rewrite_seq: 0,
+            rewrite_in_flight: false,
             translation_task: None,
+            rewrite_task: None,
+            vi_focused: false,
+            tr_focused: false,
             manual_override: false,
             autostart_enabled: is_autostart_enabled(),
             startup_status: String::new(),
@@ -294,9 +320,17 @@ impl BiLiveApp {
         }
     }
 
+    fn cancel_rewrite(&mut self) {
+        if let Some(task) = self.rewrite_task.take() {
+            task.abort();
+        }
+        self.rewrite_in_flight = false;
+    }
+
     fn clear_draft(&mut self) {
         self.record_current_to_history("");
         self.cancel_translation();
+        self.cancel_rewrite();
         self.vi_text.clear();
         self.translated_text.clear();
         self.manual_override = false;
@@ -359,6 +393,37 @@ impl BiLiveApp {
             repaint_ctx.request_repaint();
         });
         self.translation_task = Some(task.abort_handle());
+    }
+
+    fn trigger_rewrite(&mut self, ctx: &egui::Context) {
+        if !self.config.active_provider.supports_rewrite() {
+            return;
+        }
+        let input = self.vi_text.clone();
+        if input.trim().is_empty() {
+            return;
+        }
+        self.cancel_rewrite();
+        self.rewrite_seq += 1;
+        let seq = self.rewrite_seq;
+        self.rewrite_in_flight = true;
+
+        let provider = build_provider(&self.config, &self.web_bridge);
+        let tx = self.rewrite_tx.clone();
+        let tone = self.config.tone;
+        let repaint_ctx = ctx.clone();
+
+        self.status_text = format!("Đang viết lại tiếng Việt ({})...", provider.name());
+
+        let task = self.runtime.spawn(async move {
+            let res = provider
+                .rewrite_vietnamese(&input, tone)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(RewriteResultMsg { seq, result: res });
+            repaint_ctx.request_repaint();
+        });
+        self.rewrite_task = Some(task.abort_handle());
     }
 
     fn trigger_connection_test(&mut self, ctx: &egui::Context) {
@@ -592,7 +657,7 @@ impl eframe::App for BiLiveApp {
             self.show_window(ctx, Some((log_x, log_y)), Some((phys_x, phys_y)));
         }
 
-        // 3. Receive async translation, connection test, model discovery & bridge status
+        // 3. Receive async translation, rewrite, connection test, model discovery & bridge status
         while let Ok(msg) = self.result_rx.try_recv() {
             if msg.seq == self.request_seq && !self.manual_override {
                 match msg.result {
@@ -604,6 +669,26 @@ impl eframe::App for BiLiveApp {
                     }
                     Err(err) => {
                         self.status_text = format!("Lỗi: {err}");
+                    }
+                }
+            }
+        }
+        while let Ok(msg) = self.rewrite_rx.try_recv() {
+            if msg.seq == self.rewrite_seq {
+                self.rewrite_in_flight = false;
+                self.rewrite_task = None;
+                match msg.result {
+                    Ok(rewritten) => {
+                        let mask = script_mask(&rewritten);
+                        self.add_script_fonts(ctx, mask);
+                        self.vi_text = rewritten;
+                        self.manual_override = false;
+                        self.dirty_since = None;
+                        self.status_text = "Đã viết lại tiếng Việt ✓".to_string();
+                        self.trigger_translation(ctx);
+                    }
+                    Err(err) => {
+                        self.status_text = format!("Lỗi viết lại: {err}");
                     }
                 }
             }
@@ -737,14 +822,124 @@ impl eframe::App for BiLiveApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             // Header
             ui.horizontal(|ui| {
-                ui.strong("BiLive");
-                ui.separator();
-                let target_label = self
-                    .target_ctx
-                    .as_ref()
-                    .map(|c| format!("→ {}", c.control_name))
-                    .unwrap_or_else(|| "Chờ Ctrl+Shift+Click".to_string());
-                ui.label(target_label);
+                ui.label(
+                    egui::RichText::new("BiLive")
+                        .strong()
+                        .size(14.5)
+                        .color(ACCENT),
+                );
+
+                if !self.show_settings && !self.show_history {
+                    // Ngôn ngữ & Kiểu xuất được đưa lên thanh Header
+                    egui::ComboBox::from_id_salt("lang_combo")
+                        .width(92.0)
+                        .selected_text(self.config.target_lang.display_name())
+                        .show_ui(ui, |ui| {
+                            for &lang in TargetLanguage::ALL {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.config.target_lang,
+                                        lang,
+                                        lang.display_name(),
+                                    )
+                                    .changed()
+                                {
+                                    self.manual_override = false;
+                                    self.trigger_translation(ctx);
+                                }
+                            }
+                        });
+
+                    egui::ComboBox::from_id_salt("mode_combo")
+                        .width(92.0)
+                        .selected_text(output_mode_short_label(self.config.output_mode))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.config.output_mode,
+                                OutputMode::ChatNewline,
+                                OutputMode::ChatNewline.label(),
+                            );
+                            ui.selectable_value(
+                                &mut self.config.output_mode,
+                                OutputMode::ChatCompact,
+                                OutputMode::ChatCompact.label(),
+                            );
+                            ui.selectable_value(
+                                &mut self.config.output_mode,
+                                OutputMode::ChatSlash,
+                                OutputMode::ChatSlash.label(),
+                            );
+                            ui.selectable_value(
+                                &mut self.config.output_mode,
+                                OutputMode::EmailBlock,
+                                OutputMode::EmailBlock.label(),
+                            );
+                        });
+
+                    // Nút viết lại câu tiếng Việt bằng AI (disabled trên DeepL & Google Translate)
+                    let can_rewrite = self.config.active_provider.supports_rewrite();
+                    let has_vi = !self.vi_text.trim().is_empty();
+                    let rewrite_enabled = can_rewrite && has_vi && !self.rewrite_in_flight;
+                    let wand_size = egui::vec2(26.0, 24.0);
+                    let (wand_rect, wand_resp) = ui.allocate_exact_size(
+                        wand_size,
+                        if rewrite_enabled {
+                            egui::Sense::click()
+                        } else {
+                            egui::Sense::hover()
+                        },
+                    );
+                    let wand_fill = if !can_rewrite {
+                        BG_SUBTLE
+                    } else if self.rewrite_in_flight || (rewrite_enabled && wand_resp.hovered()) {
+                        REWRITE_SOFT
+                    } else {
+                        egui::Color32::WHITE
+                    };
+                    let wand_stroke = if !can_rewrite {
+                        egui::Stroke::new(1.0_f32, crate::theme::BORDER_SUBTLE)
+                    } else if rewrite_enabled && wand_resp.hovered() {
+                        egui::Stroke::new(1.2_f32, REWRITE_ACCENT)
+                    } else {
+                        egui::Stroke::new(1.0_f32, BORDER_INPUT)
+                    };
+                    let wand_color = if !can_rewrite {
+                        egui::Color32::from_rgb(0x94, 0xA3, 0xB8)
+                    } else if !has_vi {
+                        REWRITE_ACCENT.gamma_multiply(0.45)
+                    } else {
+                        REWRITE_ACCENT
+                    };
+                    ui.painter().rect(
+                        wand_rect,
+                        egui::Rounding::same(6.0),
+                        wand_fill,
+                        wand_stroke,
+                    );
+                    draw_rewrite_wand_icon(ui.painter(), wand_rect.shrink(3.0), wand_color);
+
+                    let wand_tip = if !can_rewrite {
+                        "Không có tác dụng khi dùng Google Translate hoặc DeepL.\nChỉ khả dụng với AI provider (Gemini, OpenAI/Compatible, Ollama)."
+                    } else if self.rewrite_in_flight {
+                        "Đang viết lại câu tiếng Việt cho rõ ràng, mạch lạc..."
+                    } else if !has_vi {
+                        "Viết lại câu tiếng Việt cho rõ ràng, mạch lạc, chuẩn ngữ pháp (hãy nhập văn bản trước)."
+                    } else {
+                        "Viết lại câu tiếng Việt cho rõ ràng, mạch lạc, chuẩn ngữ pháp (dùng AI đang chọn)."
+                    };
+                    let wand_resp = wand_resp.on_hover_text(wand_tip);
+                    if rewrite_enabled && wand_resp.clicked() {
+                        self.trigger_rewrite(ctx);
+                    }
+                } else {
+                    ui.separator();
+                    let target_label = self
+                        .target_ctx
+                        .as_ref()
+                        .map(|c| format!("→ {}", c.control_name))
+                        .unwrap_or_else(|| "Chờ Ctrl+Shift+Click".to_string());
+                    ui.label(egui::RichText::new(target_label).color(TEXT_SECONDARY));
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Gear Settings icon button
@@ -785,7 +980,9 @@ impl eframe::App for BiLiveApp {
                         self.show_history = false;
                         self.refresh_bridge_status(ctx);
                     }
-                    ui.small(badge.short_name);
+                    if self.show_settings || self.show_history {
+                        ui.small(badge.short_name);
+                    }
 
                     ui.separator();
 
@@ -810,7 +1007,9 @@ impl eframe::App for BiLiveApp {
                     }
                 });
             });
+            ui.add_space(2.0);
             ui.separator();
+            ui.add_space(2.0);
 
             if self.show_settings {
                 self.render_settings(ctx, ui);
@@ -823,7 +1022,7 @@ impl eframe::App for BiLiveApp {
 
             let editor_font = egui::FontId::proportional(self.config.editor_font_size);
             let avail_w = ui.available_width();
-            let wrap_width = (avail_w - 22.0).max(100.0);
+            let wrap_width = (avail_w - 30.0).max(100.0);
             let vi_needed = measure_editor_height(ui, &self.vi_text, &editor_font, wrap_width);
             let tr_needed =
                 measure_editor_height(ui, &self.translated_text, &editor_font, wrap_width);
@@ -841,7 +1040,7 @@ impl eframe::App for BiLiveApp {
                     .clamp(self.base_popup_height, max_win_h),
             );
 
-            let avail_h = (ui.available_height() - 82.0).max(MIN_EDITOR_BOX_H * 2.0);
+            let avail_h = (ui.available_height() - 102.0).max(MIN_EDITOR_BOX_H * 2.0);
             let (vi_h, tr_h) = compute_box_heights(
                 avail_h,
                 base_avail_h,
@@ -851,9 +1050,21 @@ impl eframe::App for BiLiveApp {
                 self.user_pinned_split,
             );
 
-            // Step 4A: Vietnamese input (+ nút cỡ chữ cho cả 2 ô)
+            // Step 4A: Vietnamese input card (+ đích đến & nút cỡ chữ)
             ui.horizontal(|ui| {
-                ui.label("Nhập tiếng Việt:");
+                ui.label(
+                    egui::RichText::new("Nhập tiếng Việt")
+                        .strong()
+                        .size(12.5)
+                        .color(TEXT_SECONDARY),
+                );
+                if let Some(target) = &self.target_ctx {
+                    ui.label(
+                        egui::RichText::new(format!("→ {}", target.control_name))
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let can_up = self.config.editor_font_size < MAX_EDITOR_FONT_SIZE;
                     let can_down = self.config.editor_font_size > MIN_EDITOR_FONT_SIZE;
@@ -875,19 +1086,25 @@ impl eframe::App for BiLiveApp {
                     ui.small("Cỡ chữ:");
                 });
             });
-            let vi_resp = egui::ScrollArea::vertical()
-                .id_salt("vi_editor_scroll")
-                .max_height(vi_h)
-                .auto_shrink([false, false])
+            let vi_resp = editor_card_frame(false, self.vi_focused)
                 .show(ui, |ui| {
-                    ui.add_sized(
-                        [ui.available_width(), vi_h],
-                        egui::TextEdit::multiline(&mut self.vi_text)
-                            .font(editor_font.clone())
-                            .hint_text("Gõ tiếng Việt tại đây..."),
-                    )
+                    egui::ScrollArea::vertical()
+                        .id_salt("vi_editor_scroll")
+                        .max_height((vi_h - 12.0).max(48.0))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_sized(
+                                [ui.available_width(), (vi_h - 12.0).max(48.0)],
+                                egui::TextEdit::multiline(&mut self.vi_text)
+                                    .frame(false)
+                                    .font(editor_font.clone())
+                                    .hint_text("Gõ tiếng Việt tại đây..."),
+                            )
+                        })
+                        .inner
                 })
                 .inner;
+            self.vi_focused = vi_resp.has_focus();
             if self.focus_vi_next_frame {
                 vi_resp.request_focus();
                 self.focus_vi_next_frame = false;
@@ -901,7 +1118,7 @@ impl eframe::App for BiLiveApp {
                 ctx.request_repaint_after(Duration::from_millis(self.config.debounce_ms));
             }
 
-            // Draggable horizontal divider between the 2 text boxes
+            // Draggable horizontal divider between the 2 text cards
             let (split_rect, split_resp) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width(), 10.0),
                 egui::Sense::click_and_drag(),
@@ -910,19 +1127,19 @@ impl eframe::App for BiLiveApp {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
             }
             let line_color = if split_resp.dragged() {
-                ui.visuals().selection.stroke.color
+                ACCENT
             } else if split_resp.hovered() {
-                ui.visuals().strong_text_color().gamma_multiply(0.6)
+                TEXT_MUTED
             } else {
-                ui.visuals().widgets.noninteractive.bg_stroke.color
+                crate::theme::BORDER_SUBTLE
             };
             let cy = split_rect.center().y;
             ui.painter().line_segment(
                 [egui::pos2(split_rect.left(), cy), egui::pos2(split_rect.right(), cy)],
                 egui::Stroke::new(1.0_f32, line_color),
             );
-            let grip = egui::Rect::from_center_size(split_rect.center(), egui::vec2(40.0, 3.0));
-            ui.painter().rect_filled(grip, 1.5, line_color);
+            let grip = egui::Rect::from_center_size(split_rect.center(), egui::vec2(44.0, 3.5));
+            ui.painter().rect_filled(grip, 1.75, line_color);
 
             if split_resp.double_clicked() {
                 self.config.editor_split_ratio = DEFAULT_EDITOR_SPLIT_RATIO;
@@ -943,26 +1160,41 @@ impl eframe::App for BiLiveApp {
             }
             split_resp.on_hover_text("Kéo lên/xuống để đổi chiều cao 2 ô (nhấp đúp để cân bằng)");
 
-            // Step 4B: Real-time translation output
+            // Step 4B: Real-time translation output card
             ui.horizontal(|ui| {
-                ui.label("Bản dịch real-time:");
+                ui.label(
+                    egui::RichText::new("Bản dịch real-time")
+                        .strong()
+                        .size(12.5)
+                        .color(TEXT_SECONDARY),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.small(&self.status_text);
+                    ui.label(
+                        egui::RichText::new(&self.status_text)
+                            .small()
+                            .color(status_color(&self.status_text)),
+                    );
                 });
             });
-            let tr_resp = egui::ScrollArea::vertical()
-                .id_salt("tr_editor_scroll")
-                .max_height(tr_h)
-                .auto_shrink([false, false])
+            let tr_resp = editor_card_frame(true, self.tr_focused)
                 .show(ui, |ui| {
-                    ui.add_sized(
-                        [ui.available_width(), tr_h],
-                        egui::TextEdit::multiline(&mut self.translated_text)
-                            .font(editor_font)
-                            .hint_text("Bản dịch tự động hiển thị tại đây..."),
-                    )
+                    egui::ScrollArea::vertical()
+                        .id_salt("tr_editor_scroll")
+                        .max_height((tr_h - 12.0).max(48.0))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_sized(
+                                [ui.available_width(), (tr_h - 12.0).max(48.0)],
+                                egui::TextEdit::multiline(&mut self.translated_text)
+                                    .frame(false)
+                                    .font(editor_font)
+                                    .hint_text("Bản dịch tự động hiển thị tại đây..."),
+                            )
+                        })
+                        .inner
                 })
                 .inner;
+            self.tr_focused = tr_resp.has_focus();
             if tr_resp.changed() {
                 self.manual_override = true;
                 self.status_text = "Đã sửa tay".to_string();
@@ -970,56 +1202,21 @@ impl eframe::App for BiLiveApp {
 
             ui.add_space(6.0);
 
-            // Footer: Step 3 (Language/Mode/Tone) + Clear + Step 5 (Export)
+            // Footer: Gồm văn bản gốc (+ Văn phong nếu LLM) bên trái; Xóa & Xuất kết quả bên phải
             ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("lang_combo")
-                    .selected_text(self.config.target_lang.display_name())
-                    .show_ui(ui, |ui| {
-                        for &lang in TargetLanguage::ALL {
-                            if ui
-                                .selectable_value(
-                                    &mut self.config.target_lang,
-                                    lang,
-                                    lang.display_name(),
-                                )
-                                .changed()
-                            {
-                                self.manual_override = false;
-                                self.trigger_translation(ctx);
-                            }
-                        }
-                    });
+                if ui
+                    .checkbox(&mut self.config.include_source, "Gồm văn bản gốc")
+                    .on_hover_text("Bật: xuất cả tiếng Việt + bản dịch. Tắt: chỉ xuất bản dịch.")
+                    .changed()
+                {
+                    self.persist_config();
+                }
 
-                egui::ComboBox::from_id_salt("mode_combo")
-                    .selected_text(self.config.output_mode.label())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.config.output_mode,
-                            OutputMode::ChatNewline,
-                            OutputMode::ChatNewline.label(),
-                        );
-                        ui.selectable_value(
-                            &mut self.config.output_mode,
-                            OutputMode::ChatCompact,
-                            OutputMode::ChatCompact.label(),
-                        );
-                        ui.selectable_value(
-                            &mut self.config.output_mode,
-                            OutputMode::ChatSlash,
-                            OutputMode::ChatSlash.label(),
-                        );
-                        ui.selectable_value(
-                            &mut self.config.output_mode,
-                            OutputMode::EmailBlock,
-                            OutputMode::EmailBlock.label(),
-                        );
-                    });
-
-                ui.checkbox(&mut self.config.include_source, "Gồm văn bản gốc");
-
-                // Văn phong chỉ có tác dụng với Gemini/OpenAI/Ollama; Google Translate và DeepL bỏ qua.
                 if self.config.active_provider.supports_tone()
-                    && ui.button(self.config.tone.label()).clicked()
+                    && ui
+                        .button(self.config.tone.label())
+                        .on_hover_text("Đổi văn phong dịch & viết lại (Thân mật / Lịch sự)")
+                        .clicked()
                 {
                     self.config.tone = match self.config.tone {
                         Tone::Casual => Tone::Formal,
@@ -1030,7 +1227,7 @@ impl eframe::App for BiLiveApp {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Xuất kết quả (Ctrl+Enter)").clicked() {
+                    if ui.add(primary_button("Xuất kết quả (Ctrl+Enter)")).clicked() {
                         self.export_and_paste(ctx);
                     }
                     if ui.button("Xóa").clicked() {
@@ -1117,7 +1314,7 @@ impl BiLiveApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for entry in &matches {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                    section_card_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let badge = self.icons.for_provider(entry.provider, "");
                             ui.add(make_image(
@@ -1217,59 +1414,64 @@ impl BiLiveApp {
             .id_salt("settings_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.heading("Cài đặt động cơ dịch");
-                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("Cài đặt động cơ dịch")
+                        .strong()
+                        .size(16.0),
+                );
+                ui.add_space(4.0);
 
-                ui.horizontal(|ui| {
-                    ui.label("Chế độ dịch:");
-                    let active_ep = self.config.active_profile().endpoint.as_str();
-                    let cur_badge = self.icons.for_provider(self.config.active_provider, active_ep);
-                    ui.add(make_image(
-                        ui,
-                        cur_badge.texture_id,
-                        16.0,
-                        cur_badge.monochrome,
-                        cur_badge.tint_override,
-                    ));
-                    let mut picked_kind = None;
-                    egui::ComboBox::from_id_salt("provider_kind")
-                        .selected_text(self.config.active_provider.label())
-                        .show_ui(ui, |ui| {
-                            for &kind in ProviderKind::ALL {
-                                let ep = self.config.profiles.get(kind).endpoint.as_str();
-                                let badge = self.icons.for_provider(kind, ep);
-                                let selected = self.config.active_provider == kind;
-                                ui.horizontal(|ui| {
-                                    ui.add(make_image(
-                                        ui,
-                                        badge.texture_id,
-                                        15.0,
-                                        badge.monochrome,
-                                        badge.tint_override,
-                                    ));
-                                    if ui.selectable_label(selected, kind.label()).clicked() {
-                                        picked_kind = Some(kind);
-                                        ui.close_menu();
-                                    }
-                                });
+                section_card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Chế độ dịch:");
+                        let active_ep = self.config.active_profile().endpoint.as_str();
+                        let cur_badge =
+                            self.icons.for_provider(self.config.active_provider, active_ep);
+                        ui.add(make_image(
+                            ui,
+                            cur_badge.texture_id,
+                            16.0,
+                            cur_badge.monochrome,
+                            cur_badge.tint_override,
+                        ));
+                        let mut picked_kind = None;
+                        egui::ComboBox::from_id_salt("provider_kind")
+                            .selected_text(self.config.active_provider.label())
+                            .show_ui(ui, |ui| {
+                                for &kind in ProviderKind::ALL {
+                                    let ep = self.config.profiles.get(kind).endpoint.as_str();
+                                    let badge = self.icons.for_provider(kind, ep);
+                                    let selected = self.config.active_provider == kind;
+                                    ui.horizontal(|ui| {
+                                        ui.add(make_image(
+                                            ui,
+                                            badge.texture_id,
+                                            15.0,
+                                            badge.monochrome,
+                                            badge.tint_override,
+                                        ));
+                                        if ui.selectable_label(selected, kind.label()).clicked() {
+                                            picked_kind = Some(kind);
+                                            ui.close_menu();
+                                        }
+                                    });
+                                }
+                            });
+                        if let Some(kind) = picked_kind {
+                            self.config.active_provider = kind;
+                            self.test_status.clear();
+                            self.models_status.clear();
+                            if kind == ProviderKind::GoogleTranslateWeb {
+                                self.refresh_bridge_status(ctx);
                             }
-                        });
-                    if let Some(kind) = picked_kind {
-                        self.config.active_provider = kind;
-                        self.test_status.clear();
-                        self.models_status.clear();
-                        if kind == ProviderKind::GoogleTranslateWeb {
-                            self.refresh_bridge_status(ctx);
                         }
-                    }
-                });
+                    });
 
-                let active_kind = self.config.active_provider;
+                    let active_kind = self.config.active_provider;
 
-                if active_kind == ProviderKind::GoogleTranslateWeb {
-                    let (ext_ok, tab_ok) = self.bridge_connected;
-                    ui.add_space(4.0);
-                    ui.group(|ui| {
+                    if active_kind == ProviderKind::GoogleTranslateWeb {
+                        let (ext_ok, tab_ok) = self.bridge_connected;
+                        ui.add_space(4.0);
                         ui.label(format!(
                             "1. Extension Chrome/Edge: {}",
                             if ext_ok {
@@ -1286,119 +1488,133 @@ impl BiLiveApp {
                                 "Chưa thấy tab mở"
                             }
                         ));
-                        ui.small("Hướng dẫn: Mở chrome://extensions (hoặc edge://extensions) → bật Developer mode → Load unpacked thư mục 'chrome_extension' cạnh BiLive.exe → mở 1 tab Google Translate.");
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Mở tab Google Translate").clicked() {
-                            let _ = std::process::Command::new("cmd")
-                                .args([
-                                    "/C",
-                                    "start",
-                                    "",
-                                    "https://translate.google.com/?sl=vi&tl=en&op=translate",
-                                ])
-                                .spawn();
-                        }
-                        if ui.button("Mở thư mục chrome_extension").clicked() {
-                            if let Some(dir) = find_extension_dir() {
-                                let _ = std::process::Command::new("explorer").arg(dir).spawn();
-                            }
-                        }
-                        if ui.button("Làm mới trạng thái").clicked() {
-                            self.refresh_bridge_status(ctx);
-                        }
-                    });
-                } else {
-                    if active_kind.requires_api_key() {
-                        ui.horizontal(|ui| {
-                            ui.label("API Key:");
-                            let key_ref = &mut self.config.active_profile_mut().api_key;
-                            ui.add(egui::TextEdit::singleline(key_ref).password(true));
-                        });
-                        if secret_store_available() {
-                            ui.small("🔒 API key được lưu mã hóa trong Windows Credential Manager, không ghi vào config.toml.");
-                        }
-                    }
-
-                    if active_kind != ProviderKind::DeepLByok {
-                        let fetched_list = self.discovered_models.get(&active_kind).cloned();
-                        ui.horizontal(|ui| {
-                            ui.label("Model:");
-                            let model_ref = &mut self.config.active_profile_mut().model;
-                            ui.text_edit_singleline(model_ref);
-                            if let Some(models) = fetched_list {
-                                egui::ComboBox::from_id_salt("discovered_models_combo")
-                                    .selected_text("Chọn model khả dụng")
-                                    .show_ui(ui, |ui| {
-                                        for m in &models {
-                                            ui.selectable_value(model_ref, m.clone(), m);
-                                        }
-                                    });
-                            }
-                        });
-                    }
-
-                    ui.horizontal(|ui| {
-                        ui.label("Endpoint:");
-                        ui.text_edit_singleline(&mut self.config.active_profile_mut().endpoint);
-                    });
-
-                    if active_kind == ProviderKind::OpenAiByok {
+                        ui.label(
+                            egui::RichText::new("Mở chrome://extensions (hoặc edge://extensions) → bật Developer mode → Load unpacked thư mục 'chrome_extension' cạnh BiLive.exe → mở 1 tab Google Translate.")
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.small("Preset:");
-                            if ui.small_button("OpenAI").clicked() {
-                                let p = self.config.active_profile_mut();
-                                p.endpoint =
-                                    "https://api.openai.com/v1/chat/completions".to_string();
-                                p.model = "gpt-4o-mini".to_string();
+                            if ui.button("Mở tab Google Translate").clicked() {
+                                let _ = std::process::Command::new("cmd")
+                                    .args([
+                                        "/C",
+                                        "start",
+                                        "",
+                                        "https://translate.google.com/?sl=vi&tl=en&op=translate",
+                                    ])
+                                    .spawn();
                             }
-                            if ui.small_button("NVIDIA NIM").clicked() {
-                                let p = self.config.active_profile_mut();
-                                p.endpoint =
-                                    "https://integrate.api.nvidia.com/v1/chat/completions"
-                                        .to_string();
-                                p.model = "meta/llama-3.3-70b-instruct".to_string();
+                            if ui.button("Mở thư mục chrome_extension").clicked() {
+                                if let Some(dir) = find_extension_dir() {
+                                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                                }
                             }
-                            if ui.small_button("OpenRouter").clicked() {
-                                let p = self.config.active_profile_mut();
-                                p.endpoint =
-                                    "https://openrouter.ai/api/v1/chat/completions".to_string();
-                                p.model = "google/gemini-2.5-flash".to_string();
-                            }
-                            if ui.small_button("Groq").clicked() {
-                                let p = self.config.active_profile_mut();
-                                p.endpoint =
-                                    "https://api.groq.com/openai/v1/chat/completions".to_string();
-                                p.model = "llama-3.3-70b-versatile".to_string();
+                            if ui.button("Làm mới trạng thái").clicked() {
+                                self.refresh_bridge_status(ctx);
                             }
                         });
-                    }
+                    } else {
+                        if active_kind.requires_api_key() {
+                            ui.horizontal(|ui| {
+                                ui.label("API Key:");
+                                let key_ref = &mut self.config.active_profile_mut().api_key;
+                                ui.add(egui::TextEdit::singleline(key_ref).password(true));
+                            });
+                            if secret_store_available() {
+                                ui.label(
+                                    egui::RichText::new("🔒 API key lưu mã hóa trong Windows Credential Manager, không ghi vào config.toml.")
+                                        .small()
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                        }
 
-                    if active_kind == ProviderKind::DeepLByok {
+                        if active_kind != ProviderKind::DeepLByok {
+                            let fetched_list = self.discovered_models.get(&active_kind).cloned();
+                            ui.horizontal(|ui| {
+                                ui.label("Model:");
+                                let model_ref = &mut self.config.active_profile_mut().model;
+                                ui.text_edit_singleline(model_ref);
+                                if let Some(models) = fetched_list {
+                                    egui::ComboBox::from_id_salt("discovered_models_combo")
+                                        .selected_text("Chọn model khả dụng")
+                                        .show_ui(ui, |ui| {
+                                            for m in &models {
+                                                ui.selectable_value(model_ref, m.clone(), m);
+                                            }
+                                        });
+                                }
+                            });
+                        }
+
                         ui.horizontal(|ui| {
-                            ui.label("DeepL EN:");
-                            egui::ComboBox::from_id_salt("deepl_en_variant")
-                                .selected_text(&self.config.deepl_english_variant)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.config.deepl_english_variant,
-                                        "EN-US".to_string(),
-                                        "EN-US (American)",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.config.deepl_english_variant,
-                                        "EN-GB".to_string(),
-                                        "EN-GB (British)",
-                                    );
-                                });
+                            ui.label("Endpoint:");
+                            ui.text_edit_singleline(&mut self.config.active_profile_mut().endpoint);
                         });
+
+                        if active_kind == ProviderKind::OpenAiByok {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("Preset:").small().color(TEXT_MUTED));
+                                if ui.small_button("OpenAI").clicked() {
+                                    let p = self.config.active_profile_mut();
+                                    p.endpoint =
+                                        "https://api.openai.com/v1/chat/completions".to_string();
+                                    p.model = "gpt-4o-mini".to_string();
+                                }
+                                if ui.small_button("NVIDIA NIM").clicked() {
+                                    let p = self.config.active_profile_mut();
+                                    p.endpoint =
+                                        "https://integrate.api.nvidia.com/v1/chat/completions"
+                                            .to_string();
+                                    p.model = "meta/llama-3.3-70b-instruct".to_string();
+                                }
+                                if ui.small_button("OpenRouter").clicked() {
+                                    let p = self.config.active_profile_mut();
+                                    p.endpoint =
+                                        "https://openrouter.ai/api/v1/chat/completions".to_string();
+                                    p.model = "google/gemini-2.5-flash".to_string();
+                                }
+                                if ui.small_button("Groq").clicked() {
+                                    let p = self.config.active_profile_mut();
+                                    p.endpoint =
+                                        "https://api.groq.com/openai/v1/chat/completions"
+                                            .to_string();
+                                    p.model = "llama-3.3-70b-versatile".to_string();
+                                }
+                            });
+                        }
+
+                        if active_kind == ProviderKind::DeepLByok {
+                            ui.horizontal(|ui| {
+                                ui.label("DeepL EN:");
+                                egui::ComboBox::from_id_salt("deepl_en_variant")
+                                    .selected_text(&self.config.deepl_english_variant)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.config.deepl_english_variant,
+                                            "EN-US".to_string(),
+                                            "EN-US (American)",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.config.deepl_english_variant,
+                                            "EN-GB".to_string(),
+                                            "EN-GB (British)",
+                                        );
+                                    });
+                            });
+                        }
                     }
-                }
+                });
 
                 ui.add_space(6.0);
-                ui.group(|ui| {
-                    ui.label("Khởi động");
+                section_card_frame().show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Khởi động & Phản hồi")
+                            .strong()
+                            .size(12.5)
+                            .color(TEXT_SECONDARY),
+                    );
                     let mut autostart = self.autostart_enabled;
                     if ui
                         .checkbox(&mut autostart, "Chạy cùng Windows")
@@ -1432,17 +1648,20 @@ impl BiLiveApp {
                         self.persist_config();
                     }
                     if !self.startup_status.is_empty() {
-                        ui.small(&self.startup_status);
+                        ui.label(
+                            egui::RichText::new(&self.startup_status)
+                                .small()
+                                .color(status_color(&self.startup_status)),
+                        );
                     }
-                });
-
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label("Debounce (ms):");
-                    ui.add(egui::Slider::new(&mut self.config.debounce_ms, 200..=800));
+                    ui.horizontal(|ui| {
+                        ui.label("Debounce (ms):");
+                        ui.add(egui::Slider::new(&mut self.config.debounce_ms, 200..=800));
+                    });
                 });
 
                 ui.add_space(6.0);
+                let active_kind = self.config.active_provider;
                 ui.horizontal_wrapped(|ui| {
                     if active_kind != ProviderKind::GoogleTranslateWeb
                         && ui.button("Kiểm tra model khả dụng").clicked()
@@ -1457,7 +1676,7 @@ impl BiLiveApp {
                     if ui.button("Test dịch nhanh").clicked() {
                         self.trigger_connection_test(ctx);
                     }
-                    if ui.button("Lưu & Quay lại").clicked() {
+                    if ui.add(primary_button("Lưu & Quay lại")).clicked() {
                         self.persist_config();
                         self.show_settings = false;
                         if !self.vi_text.trim().is_empty() {
@@ -1469,13 +1688,101 @@ impl BiLiveApp {
 
                 if !self.models_status.is_empty() {
                     ui.add_space(4.0);
-                    ui.small(&self.models_status);
+                    ui.label(
+                        egui::RichText::new(&self.models_status)
+                            .small()
+                            .color(status_color(&self.models_status)),
+                    );
                 }
                 if !self.test_status.is_empty() {
                     ui.add_space(2.0);
-                    ui.small(&self.test_status);
+                    ui.label(
+                        egui::RichText::new(&self.test_status)
+                            .small()
+                            .color(status_color(&self.test_status)),
+                    );
                 }
+
+                // Footer Cài đặt: Hướng dẫn sử dụng ngắn gọn (trái) + Thông tin phần mềm & số Rev (phải)
+                ui.add_space(8.0);
+                let total_w = ui.available_width();
+                let gap = 8.0;
+                let left_w = ((total_w - gap) * 0.65).max(180.0);
+                let right_w = (total_w - gap - left_w).max(120.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            section_card_frame().show(ui, |ui| {
+                                ui.set_min_width(left_w - 22.0);
+                                ui.label(
+                                    egui::RichText::new("Hướng dẫn nhanh")
+                                        .strong()
+                                        .size(12.5)
+                                        .color(ACCENT),
+                                );
+                                ui.add_space(2.0);
+                                for line in [
+                                    "• Ctrl+Shift+Click vào ô chat/email để mở khung dịch tại chỗ.",
+                                    "• Ctrl+Enter: Xuất & tự dán (kèm giữ kết quả ở Clipboard).",
+                                    "• Esc / X: Ẩn xuống khay; Ctrl+H: Lịch sử; Ctrl+−/=: Cỡ chữ.",
+                                    "• Tray: 1 click bật/tắt · kích đúp mở · chuột phải cài đặt/thoát.",
+                                ] {
+                                    ui.label(egui::RichText::new(line).small().color(TEXT_SECONDARY));
+                                }
+                            });
+                        },
+                    );
+
+                    ui.add_space(gap);
+
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            section_card_frame().show(ui, |ui| {
+                                ui.set_min_width(right_w - 22.0);
+                                ui.label(
+                                    egui::RichText::new("Thông tin phần mềm")
+                                        .strong()
+                                        .size(12.5)
+                                        .color(ACCENT),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "BiLive · Rev v{}",
+                                        env!("CARGO_PKG_VERSION")
+                                    ))
+                                    .strong()
+                                    .small(),
+                                );
+                                ui.label(
+                                    egui::RichText::new("Tác giả: datbi201")
+                                        .small()
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.label(
+                                    egui::RichText::new("Rust · Win32 UIA")
+                                        .small()
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                        },
+                    );
+                });
             });
+    }
+}
+
+fn output_mode_short_label(mode: OutputMode) -> &'static str {
+    match mode {
+        OutputMode::ChatNewline => "Chat (---)",
+        OutputMode::ChatCompact => "Chat gọn",
+        OutputMode::ChatSlash => "Chat (/)",
+        OutputMode::EmailBlock => "Email",
     }
 }
 

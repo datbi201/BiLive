@@ -54,6 +54,28 @@ pub trait TranslationProvider: Send + Sync {
     async fn list_models(&self) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
+    fn supports_rewrite(&self) -> bool {
+        false
+    }
+    async fn rewrite_vietnamese(&self, _text: &str, _tone: Tone) -> Result<String> {
+        Err(anyhow!(
+            "Tính năng viết lại chỉ hỗ trợ AI provider (Gemini, OpenAI/Compatible, Ollama)."
+        ))
+    }
+}
+
+/// Builds a concise prompt instructing an LLM provider to polish Vietnamese text
+/// for clarity, coherence, and grammar while preserving original meaning and structure.
+pub fn build_vietnamese_rewrite_prompt(text: &str, tone: Tone) -> String {
+    let style = match tone {
+        Tone::Casual => "tự nhiên, gần gũi, ngắn gọn phù hợp trao đổi công việc hàng ngày",
+        Tone::Formal => "lịch sự, chuyên nghiệp, trang trọng phù hợp email và trao đổi đối tác",
+    };
+    format!(
+        "Hãy viết lại đoạn văn bản tiếng Việt sau cho rõ ràng, mạch lạc và chuẩn ngữ pháp với văn phong {style}. \
+        Giữ nguyên ý nghĩa gốc, tên riêng, số liệu và cấu trúc xuống dòng. \
+        Chỉ trả về đúng đoạn tiếng Việt đã viết lại, không giải thích và không thêm dấu ngoặc kép:\n\n{text}"
+    )
 }
 
 /// Phần chung của mọi khóa cache trong một lần dịch (dùng `Arc` để khỏi clone
@@ -590,5 +612,15 @@ mod tests {
             .unwrap();
         assert_eq!(out.total_segments, 3);
         assert_eq!(raw.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn rewrite_prompt_includes_tone_and_input() {
+        let formal = build_vietnamese_rewrite_prompt("mai hop nhe", Tone::Formal);
+        assert!(formal.contains("lịch sự"));
+        assert!(formal.contains("mai hop nhe"));
+
+        let casual = build_vietnamese_rewrite_prompt("mai hop nhe", Tone::Casual);
+        assert!(casual.contains("tự nhiên"));
     }
 }

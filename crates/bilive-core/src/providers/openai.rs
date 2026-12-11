@@ -106,6 +106,39 @@ impl TranslationProvider for OpenAiProvider {
         Ok(text.trim().to_string())
     }
 
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    async fn rewrite_vietnamese(&self, text: &str, tone: crate::Tone) -> Result<String> {
+        if self.api_key.trim().is_empty() {
+            return Err(anyhow!("Chưa nhập API Key trong Cài đặt lõi dịch."));
+        }
+        let prompt = crate::engine::build_vietnamese_rewrite_prompt(text, tone);
+        let body = json!({
+            "model": self.model,
+            "temperature": 0.3,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are a Vietnamese language editor. Return ONLY the rewritten Vietnamese text."
+                },
+                { "role": "user", "content": prompt }
+            ]
+        });
+        let chat_url = derive_chat_endpoint(&self.endpoint);
+        let rb = self
+            .client
+            .post(chat_url)
+            .bearer_auth(self.api_key.trim())
+            .json(&body);
+        let resp: serde_json::Value = crate::http::send_with_retry(rb).await?.json().await?;
+        let out = resp["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Phản hồi OpenAI không hợp lệ"))?;
+        Ok(out.trim().to_string())
+    }
+
     async fn list_models(&self) -> Result<Vec<String>> {
         if self.api_key.trim().is_empty() {
             return Err(anyhow!("Chưa nhập API Key để kiểm tra mô hình."));

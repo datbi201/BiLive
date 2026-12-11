@@ -39,6 +39,11 @@ impl ProviderKind {
         matches!(self, Self::GeminiByok | Self::OpenAiByok | Self::OllamaLocal)
     }
 
+    /// Viết lại câu tiếng Việt bằng AI chỉ khả dụng với các nhà cung cấp LLM.
+    pub fn supports_rewrite(&self) -> bool {
+        self.supports_tone()
+    }
+
     pub fn requires_api_key(&self) -> bool {
         !matches!(self, Self::OllamaLocal | Self::GoogleTranslateWeb)
     }
@@ -542,5 +547,14 @@ endpoint = "https://api.openai.com/v1/chat/completions"
         assert_eq!(big.editor_split_ratio, DEFAULT_EDITOR_SPLIT_RATIO);
         let split = AppConfig::from_toml_str("editor_split_ratio = 0.99\n").unwrap();
         assert_eq!(split.editor_split_ratio, MAX_EDITOR_SPLIT_RATIO);
+    }
+
+    #[test]
+    fn rewrite_only_enabled_for_llm_providers() {
+        assert!(ProviderKind::GeminiByok.supports_rewrite());
+        assert!(ProviderKind::OpenAiByok.supports_rewrite());
+        assert!(ProviderKind::OllamaLocal.supports_rewrite());
+        assert!(!ProviderKind::DeepLByok.supports_rewrite());
+        assert!(!ProviderKind::GoogleTranslateWeb.supports_rewrite());
     }
 }

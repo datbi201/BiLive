@@ -130,6 +130,28 @@ impl TranslationProvider for GeminiProvider {
         Ok(text.trim().to_string())
     }
 
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    async fn rewrite_vietnamese(&self, text: &str, tone: crate::Tone) -> Result<String> {
+        if self.api_key.trim().is_empty() {
+            return Err(anyhow!("Chưa nhập Gemini API Key trong Cài đặt lõi dịch."));
+        }
+        let url = format!("{}/models/{}:generateContent", self.endpoint, self.model);
+        let prompt = crate::engine::build_vietnamese_rewrite_prompt(text, tone);
+        let disable_thinking = supports_zero_thinking_budget(&self.model);
+        let mut resp = self.send_generate(&url, &prompt, disable_thinking).await;
+        if disable_thinking && is_bad_request(&resp) {
+            resp = self.send_generate(&url, &prompt, false).await;
+        }
+        let resp = resp?;
+        let out = resp["candidates"][0]["content"]["parts"][0]["text"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Phản hồi Gemini không hợp lệ"))?;
+        Ok(out.trim().to_string())
+    }
+
     async fn list_models(&self) -> Result<Vec<String>> {
         if self.api_key.trim().is_empty() {
             return Err(anyhow!("Chưa nhập Gemini API Key để kiểm tra mô hình."));

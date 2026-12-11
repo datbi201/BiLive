@@ -2,6 +2,7 @@
 
 mod icons;
 mod secure;
+mod theme;
 mod tray;
 mod ui;
 

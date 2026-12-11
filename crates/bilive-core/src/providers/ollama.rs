@@ -72,6 +72,36 @@ impl TranslationProvider for OllamaProvider {
         Ok(text.trim().to_string())
     }
 
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    async fn rewrite_vietnamese(&self, text: &str, tone: crate::Tone) -> Result<String> {
+        let url = format!("{}/api/chat", self.endpoint);
+        let prompt = crate::engine::build_vietnamese_rewrite_prompt(text, tone);
+        let body = json!({
+            "model": self.model,
+            "stream": false,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are a Vietnamese language editor. Output ONLY the rewritten Vietnamese text."
+                },
+                { "role": "user", "content": prompt }
+            ]
+        });
+        let rb = self
+            .client
+            .post(url)
+            .timeout(std::time::Duration::from_secs(90))
+            .json(&body);
+        let resp: serde_json::Value = crate::http::send_with_retry(rb).await?.json().await?;
+        let out = resp["message"]["content"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Phản hồi Ollama không hợp lệ"))?;
+        Ok(out.trim().to_string())
+    }
+
     async fn list_models(&self) -> Result<Vec<String>> {
         let url = format!("{}/api/tags", self.endpoint);
         let rb = self.client.get(url).timeout(std::time::Duration::from_secs(5));
