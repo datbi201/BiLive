@@ -3,7 +3,7 @@ use crate::{OutputMode, TargetLanguage};
 pub fn format_bilingual(
     vietnamese: &str,
     translated: &str,
-    lang: TargetLanguage,
+    _lang: TargetLanguage,
     mode: OutputMode,
     include_source: bool,
 ) -> String {
@@ -23,7 +23,44 @@ pub fn format_bilingual(
         OutputMode::ChatNewline => format!("{vi}\n---\n{tr}"),
         OutputMode::ChatCompact => format!("{vi}\n{tr}"),
         OutputMode::ChatSlash => format!("{vi} / {tr}"),
-        OutputMode::EmailBlock => format!("{vi}\n\n---\n[{}]\n{tr}", lang.prompt_name()),
+        OutputMode::EmailBlock => format!("{vi}\n\n---\n{tr}"),
+    }
+}
+
+/// Tách phần văn bản mới được gõ thêm sau `baseline` trong ô nhập liệu đích.
+/// Nếu người dùng lỡ xóa/sửa vào phần cuối của `baseline`, tự động thu gọn `baseline` về phần tiền tố chung.
+pub fn extract_new_after_baseline(full_text: &str, baseline: &mut String) -> String {
+    if baseline.is_empty() {
+        return full_text.to_string();
+    }
+    if let Some(rest) = full_text.strip_prefix(baseline.as_str()) {
+        return rest.to_string();
+    }
+    let common_bytes = baseline
+        .char_indices()
+        .zip(full_text.chars())
+        .take_while(|((_, a), b)| a == b)
+        .map(|((idx, c), _)| idx + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    baseline.truncate(common_bytes);
+    full_text[common_bytes..].to_string()
+}
+
+/// Ghép lại phần `baseline` (có sẵn trước khi mở BiLive) với nội dung thay thế (bản đã dịch hoặc bản tiếng Việt đã polish).
+pub fn compose_with_baseline(baseline: &str, replacement: &str, sync_new_only: bool) -> String {
+    if !sync_new_only || baseline.is_empty() {
+        return replacement.to_string();
+    }
+    if replacement.is_empty() {
+        return baseline.to_string();
+    }
+    if baseline.ends_with(|c: char| c.is_whitespace())
+        || replacement.starts_with(|c: char| c.is_whitespace())
+    {
+        format!("{baseline}{replacement}")
+    } else {
+        format!("{baseline} {replacement}")
     }
 }
 
@@ -76,7 +113,7 @@ mod tests {
             OutputMode::EmailBlock,
             true,
         );
-        assert_eq!(out, "Chào anh chị\n\n---\n[English]\nDear colleagues");
+        assert_eq!(out, "Chào anh chị\n\n---\nDear colleagues");
     }
 
     #[test]
@@ -101,5 +138,46 @@ mod tests {
     #[test]
     fn supports_ten_popular_languages() {
         assert_eq!(TargetLanguage::ALL.len(), 10);
+    }
+
+    #[test]
+    fn extracts_new_text_after_baseline_and_shrinks_on_backspace() {
+        let mut base = "Hi John, ".to_string();
+        assert_eq!(
+            extract_new_after_baseline("Hi John, hôm nay họp lúc 3h", &mut base),
+            "hôm nay họp lúc 3h"
+        );
+        assert_eq!(base, "Hi John, ");
+
+        // User backspaced the trailing space in baseline and typed Vietnamese
+        assert_eq!(
+            extract_new_after_baseline("Hi John,hôm nay", &mut base),
+            "hôm nay"
+        );
+        assert_eq!(base, "Hi John,");
+
+        // User cleared the entire box
+        assert_eq!(extract_new_after_baseline("", &mut base), "");
+        assert_eq!(base, "");
+    }
+
+    #[test]
+    fn composes_with_baseline_respecting_whitespace() {
+        assert_eq!(
+            compose_with_baseline("Hi John, ", "let's meet at 3pm", true),
+            "Hi John, let's meet at 3pm"
+        );
+        assert_eq!(
+            compose_with_baseline("Hi John,", "let's meet at 3pm", true),
+            "Hi John, let's meet at 3pm"
+        );
+        assert_eq!(
+            compose_with_baseline("Hi John,\n", "let's meet at 3pm", true),
+            "Hi John,\nlet's meet at 3pm"
+        );
+        assert_eq!(
+            compose_with_baseline("Hi John, ", "let's meet at 3pm", false),
+            "let's meet at 3pm"
+        );
     }
 }

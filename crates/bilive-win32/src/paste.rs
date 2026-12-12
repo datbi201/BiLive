@@ -9,12 +9,13 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT, VK_V,
+    VIRTUAL_KEY, VK_A, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, HWND_BOTTOM, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE,
+    BringWindowToTop, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, GA_ROOT, HWND_BOTTOM,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNOACTIVATE, WM_CLOSE,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -98,7 +99,7 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     unsafe { write_clipboard(&[(CF_UNICODETEXT, bytes)]) }
 }
 
-unsafe fn send_ctrl_v() {
+unsafe fn send_ctrl_combo(vk: VIRTUAL_KEY) {
     let inputs = [
         INPUT {
             r#type: INPUT_KEYBOARD,
@@ -113,7 +114,7 @@ unsafe fn send_ctrl_v() {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: VK_V,
+                    wVk: vk,
                     ..Default::default()
                 },
             },
@@ -122,7 +123,7 @@ unsafe fn send_ctrl_v() {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: VK_V,
+                    wVk: vk,
                     dwFlags: KEYEVENTF_KEYUP,
                     ..Default::default()
                 },
@@ -140,6 +141,41 @@ unsafe fn send_ctrl_v() {
         },
     ];
     let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+}
+
+unsafe fn focus_target_hwnd(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let h = HWND(hwnd as *mut c_void);
+    let fg_hwnd = GetForegroundWindow();
+    let fg_root = if !fg_hwnd.0.is_null() {
+        GetAncestor(fg_hwnd, GA_ROOT)
+    } else {
+        HWND::default()
+    };
+    if fg_hwnd == h || fg_root == h {
+        return false;
+    }
+
+    let fg_tid = if !fg_hwnd.0.is_null() {
+        GetWindowThreadProcessId(fg_hwnd, None)
+    } else {
+        0
+    };
+    let cur_tid = GetCurrentThreadId();
+    let attached =
+        fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+
+    if IsIconic(h).as_bool() {
+        let _ = ShowWindow(h, SW_RESTORE);
+    }
+    let _ = BringWindowToTop(h);
+    let _ = SetForegroundWindow(h);
+    if attached {
+        let _ = AttachThreadInput(cur_tid, fg_tid, false);
+    }
+    true
 }
 
 /// Restores a hidden or minimized HWND, positions it if requested, and brings it to foreground
@@ -198,6 +234,38 @@ pub fn hide_window_win32(hwnd: isize) {
     }
 }
 
+/// Shows and optionally positions a window without activating it or stealing keyboard focus.
+pub fn wake_window_no_activate(hwnd: isize, pos_phys: Option<(i32, i32)>) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let h = HWND(hwnd as *mut c_void);
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        if let Some((px, py)) = pos_phys {
+            let _ = SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                px,
+                py,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        } else {
+            let _ = SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
 /// Moves a hidden window offscreen and shows it without activation so `winit`/`eframe`
 /// processes `WM_CLOSE` and `RedrawRequested` cleanly on exit without visible flicker.
 pub fn wake_for_close_offscreen(hwnd: isize) {
@@ -229,28 +297,46 @@ pub fn paste_bilingual_text(hwnd: isize, text: &str) -> Result<(), String> {
         write_clipboard(&[(CF_UNICODETEXT, bytes)])?;
 
         if hwnd != 0 {
-            let h = HWND(hwnd as *mut c_void);
-            let fg_hwnd = GetForegroundWindow();
-            let fg_tid = if !fg_hwnd.0.is_null() {
-                GetWindowThreadProcessId(fg_hwnd, None)
+            if focus_target_hwnd(hwnd) {
+                std::thread::sleep(Duration::from_millis(75));
             } else {
-                0
-            };
-            let cur_tid = GetCurrentThreadId();
-            let attached = fg_tid != 0
-                && fg_tid != cur_tid
-                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            send_ctrl_combo(VK_V);
+        }
+    }
+    Ok(())
+}
 
-            if IsIconic(h).as_bool() {
-                let _ = ShowWindow(h, SW_RESTORE);
+/// Thay thế toàn bộ nội dung ô nhập liệu đang focus trong `hwnd` (Ctrl+A rồi Ctrl+V).
+/// Nếu `clipboard_after` được cung cấp và khác `paste_text`, sẽ ghi lại clipboard sau khi dán xong.
+pub fn replace_target_text(
+    hwnd: isize,
+    paste_text: &str,
+    clipboard_after: Option<&str>,
+) -> Result<(), String> {
+    let utf16: Vec<u16> = paste_text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes: Vec<u8> = utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
+    unsafe {
+        wait_for_modifiers_release();
+        write_clipboard(&[(CF_UNICODETEXT, bytes)])?;
+
+        if hwnd != 0 {
+            if focus_target_hwnd(hwnd) {
+                std::thread::sleep(Duration::from_millis(75));
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
             }
-            let _ = BringWindowToTop(h);
-            let _ = SetForegroundWindow(h);
-            if attached {
-                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            send_ctrl_combo(VK_A);
+            std::thread::sleep(Duration::from_millis(40));
+            send_ctrl_combo(VK_V);
+
+            if let Some(after) = clipboard_after {
+                if after != paste_text {
+                    std::thread::sleep(Duration::from_millis(85));
+                    copy_text_to_clipboard(after)?;
+                }
             }
-            std::thread::sleep(Duration::from_millis(75));
-            send_ctrl_v();
         }
     }
     Ok(())

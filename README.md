@@ -1,4 +1,4 @@
-# BiLive v0.2.6
+# BiLive v0.3.1
 
 <img src="crates/bilive-app/assets/icon_256.png" width="96" align="right" alt="BiLive icon">
 
@@ -7,6 +7,7 @@
 ## Tính năng
 
 - **Kích hoạt `Ctrl + Shift + Click`** vào ô nhập liệu (kiểm tra bằng Windows UI Automation, hỗ trợ cả Zalo PC / Electron).
+- **Chế độ `Ẩn ô Việt` (mới ở v0.3):** ẩn ô nhập tiếng Việt trên BiLive, đọc và dịch real-time ngay từ văn bản bạn gõ trực tiếp trong ô nhập liệu của ứng dụng đích; có nút chuyển nhanh **Toàn bộ ô** (mặc định khi mở) và **Chỉ phần mới** (chỉ dịch phần gõ thêm từ lúc mở BiLive). Hỗ trợ viết lại tiếng Việt bằng AI (nút cây đũa thần) cập nhật ngược vào ô đích và nhấn `Ctrl + Enter` trực tiếp từ ứng dụng đích để thay thế kết quả.
 - **Icon khay hệ thống:**
   - **1 click**: bật/tắt nhanh (icon xanh = đang bật, xám = tạm tắt).
   - **Kích đúp**: mở cửa sổ soạn thảo.

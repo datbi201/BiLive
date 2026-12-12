@@ -28,9 +28,34 @@ pub struct TargetInputContext {
     pub work_bottom: i32,
     pub monitor_dpi: u32,
     pub control_name: String,
+    pub initial_text: Option<String>,
+    pub can_read_text: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetTextEvent {
+    Text(String),
+    Unreadable,
+    TargetClosed,
 }
 
 pub type TriggerWakeCallback = Arc<dyn Fn(&TargetInputContext) + Send + Sync>;
+pub type RepaintWakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(not(windows))]
+#[derive(Clone)]
+pub struct TargetSyncController;
+
+#[cfg(not(windows))]
+impl TargetSyncController {
+    pub fn set_watching(&self, _watching: bool) {}
+    pub fn reset_last_text(&self, _text: Option<String>) {}
+    pub fn clear_target(&self) {}
+    pub fn set_intercept_ctrl_enter_hwnd(&self, _hwnd: isize) {}
+}
+
+#[cfg(windows)]
+pub use hook::TargetSyncController;
 
 #[cfg(not(windows))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,17 +104,24 @@ pub fn start_native_tray(
 pub fn start_ctrl_shift_click_listener(
     _enabled: Arc<AtomicBool>,
     _tx: mpsc::Sender<TargetInputContext>,
+    _text_tx: mpsc::Sender<TargetTextEvent>,
+    _export_tx: mpsc::Sender<()>,
     _wake: TriggerWakeCallback,
-) {
+    _repaint_wake: RepaintWakeCallback,
+) -> TargetSyncController {
+    TargetSyncController
 }
 
 #[cfg(windows)]
 pub fn start_ctrl_shift_click_listener(
     enabled: Arc<AtomicBool>,
     tx: mpsc::Sender<TargetInputContext>,
+    text_tx: mpsc::Sender<TargetTextEvent>,
+    export_tx: mpsc::Sender<()>,
     wake: TriggerWakeCallback,
-) {
-    hook::spawn_hook_thread(enabled, tx, wake);
+    repaint_wake: RepaintWakeCallback,
+) -> TargetSyncController {
+    hook::spawn_hook_thread(enabled, tx, text_tx, export_tx, wake, repaint_wake)
 }
 
 #[cfg(not(windows))]
@@ -108,6 +140,24 @@ pub fn paste_into_target(_hwnd: isize, _text: &str) -> Result<(), String> {
 #[cfg(windows)]
 pub fn paste_into_target(hwnd: isize, text: &str) -> Result<(), String> {
     paste::paste_bilingual_text(hwnd, text)
+}
+
+#[cfg(not(windows))]
+pub fn replace_target_text(
+    _hwnd: isize,
+    _paste_text: &str,
+    _clipboard_after: Option<&str>,
+) -> Result<(), String> {
+    Err("Auto-replace chỉ hỗ trợ trên Windows.".to_string())
+}
+
+#[cfg(windows)]
+pub fn replace_target_text(
+    hwnd: isize,
+    paste_text: &str,
+    clipboard_after: Option<&str>,
+) -> Result<(), String> {
+    paste::replace_target_text(hwnd, paste_text, clipboard_after)
 }
 
 #[cfg(not(windows))]
@@ -142,6 +192,14 @@ pub fn wake_and_focus_window(_hwnd: isize, _pos_phys: Option<(i32, i32)>) {}
 #[cfg(windows)]
 pub fn wake_and_focus_window(hwnd: isize, pos_phys: Option<(i32, i32)>) {
     paste::wake_and_focus_window(hwnd, pos_phys);
+}
+
+#[cfg(not(windows))]
+pub fn wake_window_no_activate(_hwnd: isize, _pos_phys: Option<(i32, i32)>) {}
+
+#[cfg(windows)]
+pub fn wake_window_no_activate(hwnd: isize, pos_phys: Option<(i32, i32)>) {
+    paste::wake_window_no_activate(hwnd, pos_phys);
 }
 
 #[cfg(not(windows))]

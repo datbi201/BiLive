@@ -1,27 +1,49 @@
-use crate::uia::inspect_input_at_point;
-use crate::{TargetInputContext, TriggerWakeCallback};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::Sender;
+use crate::uia::{inspect_input_with_handle, ActiveTargetHandle, TargetPollOutcome};
+use crate::{TargetInputContext, TargetTextEvent, TriggerWakeCallback};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
+use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HHOOK, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_APP,
-    WM_LBUTTONDOWN,
+    CallNextHookEx, DispatchMessageW, GetAncestor, GetForegroundWindow, GetMessageW,
+    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, GA_ROOT,
+    GA_ROOTOWNER, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 const WM_APP_SET_HOOK: u32 = WM_APP + 1;
 const WM_APP_QUIT_HOOK: u32 = WM_APP + 2;
+const WM_APP_SET_KB_HOOK: u32 = WM_APP + 3;
+
+pub(crate) enum WorkerMsg {
+    Click(i32, i32),
+    SetWatching(bool),
+    ResetLastText(Option<String>),
+    ClearTarget,
+    Shutdown,
+}
 
 struct HookState {
     enabled: Arc<AtomicBool>,
-    click_tx: Sender<(i32, i32)>,
+    active_target_hwnd: Arc<AtomicIsize>,
+    worker_tx: Sender<WorkerMsg>,
+    export_tx: Sender<()>,
+    export_wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 static HOOK_STATE: OnceLock<HookState> = OnceLock::new();
+static WORKER_TX: OnceLock<Sender<WorkerMsg>> = OnceLock::new();
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static SWALLOW_NEXT_RETURN_UP: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "system" fn low_level_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && wparam.0 as u32 == WM_LBUTTONDOWN {
@@ -31,7 +53,50 @@ unsafe extern "system" fn low_level_mouse_proc(code: i32, wparam: WPARAM, lparam
                 let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                 if ctrl && shift {
                     let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-                    let _ = st.click_tx.send((info.pt.x, info.pt.y));
+                    let _ = st.worker_tx.send(WorkerMsg::Click(info.pt.x, info.pt.y));
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+unsafe extern "system" fn low_level_keyboard_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 {
+        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let is_injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
+        if !is_injected && kb.vkCode as u16 == VK_RETURN.0 {
+            let msg = wparam.0 as u32;
+            if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                if SWALLOW_NEXT_RETURN_UP.swap(false, Ordering::SeqCst) {
+                    return LRESULT(1);
+                }
+            } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                if let Some(st) = HOOK_STATE.get() {
+                    let target_hwnd = st.active_target_hwnd.load(Ordering::Relaxed);
+                    if target_hwnd != 0 && st.enabled.load(Ordering::Relaxed) {
+                        let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                        let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                        let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                        if ctrl && !shift && !alt {
+                            let fg = GetForegroundWindow();
+                            let root = GetAncestor(fg, GA_ROOT);
+                            let root_owner = GetAncestor(fg, GA_ROOTOWNER);
+                            if fg.0 as isize == target_hwnd
+                                || root.0 as isize == target_hwnd
+                                || root_owner.0 as isize == target_hwnd
+                            {
+                                SWALLOW_NEXT_RETURN_UP.store(true, Ordering::SeqCst);
+                                let _ = st.export_tx.send(());
+                                (st.export_wake)();
+                                return LRESULT(1);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -50,7 +115,21 @@ pub fn set_mouse_hook_enabled(enabled: bool) {
     }
 }
 
+/// Dynamically installs or uninstalls `WH_KEYBOARD_LL` for `Ctrl+Enter` interception in
+/// direct target-sync mode so zero keyboard hook overhead exists otherwise.
+pub fn set_keyboard_hook_enabled(enabled: bool) {
+    let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_APP_SET_KB_HOOK, WPARAM(enabled as usize), LPARAM(0));
+        }
+    }
+}
+
 pub fn shutdown_mouse_hook() {
+    if let Some(tx) = WORKER_TX.get() {
+        let _ = tx.send(WorkerMsg::Shutdown);
+    }
     let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
     if tid != 0 {
         unsafe {
@@ -59,27 +138,166 @@ pub fn shutdown_mouse_hook() {
     }
 }
 
+#[derive(Clone)]
+pub struct TargetSyncController {
+    worker_tx: Sender<WorkerMsg>,
+    active_target_hwnd: Arc<AtomicIsize>,
+}
+
+impl TargetSyncController {
+    pub fn set_watching(&self, watching: bool) {
+        let _ = self.worker_tx.send(WorkerMsg::SetWatching(watching));
+    }
+
+    pub fn reset_last_text(&self, text: Option<String>) {
+        let _ = self.worker_tx.send(WorkerMsg::ResetLastText(text));
+    }
+
+    pub fn clear_target(&self) {
+        self.set_intercept_ctrl_enter_hwnd(0);
+        let _ = self.worker_tx.send(WorkerMsg::ClearTarget);
+    }
+
+    pub fn set_intercept_ctrl_enter_hwnd(&self, hwnd: isize) {
+        let prev = self.active_target_hwnd.swap(hwnd, Ordering::SeqCst);
+        if (prev != 0) != (hwnd != 0) {
+            set_keyboard_hook_enabled(hwnd != 0);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_hook_thread(
     enabled: Arc<AtomicBool>,
     out_tx: Sender<TargetInputContext>,
+    text_tx: Sender<TargetTextEvent>,
+    export_tx: Sender<()>,
     wake: TriggerWakeCallback,
-) {
-    let (click_tx, click_rx) = std::sync::mpsc::channel::<(i32, i32)>();
+    repaint_wake: Arc<dyn Fn() + Send + Sync>,
+) -> TargetSyncController {
+    let (worker_tx, worker_rx) = mpsc::channel::<WorkerMsg>();
+    let _ = WORKER_TX.set(worker_tx.clone());
+    let active_target_hwnd = Arc::new(AtomicIsize::new(0));
 
-    // Separate STA worker thread runs UI Automation inspection so WH_MOUSE_LL never blocks OS input.
-    std::thread::spawn(move || {
-        while let Ok((x, y)) = click_rx.recv() {
-            if let Some(ctx) = inspect_input_at_point(x, y) {
-                let ctx_copy = ctx.clone();
-                if out_tx.send(ctx).is_ok() {
-                    wake(&ctx_copy);
+    // Separate STA worker thread runs UI Automation inspection + optional target text polling
+    // so WH_MOUSE_LL / WH_KEYBOARD_LL never block OS input and COM objects remain thread-affine.
+    let worker_repaint = repaint_wake.clone();
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let uia: Option<IUIAutomation> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+
+        let mut watching = false;
+        let mut active_target: Option<ActiveTargetHandle> = None;
+        let mut last_sent: Option<String> = None;
+        let mut unreadable_streak: u8 = 0;
+        let mut unreadable_notified = false;
+
+        loop {
+            let first = if watching && active_target.is_some() {
+                match worker_rx.recv_timeout(Duration::from_millis(120)) {
+                    Ok(m) => Some(m),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match worker_rx.recv() {
+                    Ok(m) => Some(m),
+                    Err(_) => break,
+                }
+            };
+
+            let mut pending = Vec::new();
+            if let Some(m) = first {
+                pending.push(m);
+            }
+            while let Ok(m) = worker_rx.try_recv() {
+                pending.push(m);
+            }
+
+            let mut should_quit = false;
+            for msg in pending {
+                match msg {
+                    WorkerMsg::Click(x, y) => {
+                        if let Some((ctx, handle)) = inspect_input_with_handle(x, y, uia.as_ref()) {
+                            last_sent = ctx.initial_text.clone();
+                            unreadable_streak = 0;
+                            unreadable_notified = false;
+                            active_target = Some(handle);
+                            let ctx_copy = ctx.clone();
+                            if out_tx.send(ctx).is_ok() {
+                                wake(&ctx_copy);
+                            }
+                        }
+                    }
+                    WorkerMsg::SetWatching(w) => {
+                        watching = w;
+                        if w {
+                            unreadable_streak = 0;
+                            unreadable_notified = false;
+                        }
+                    }
+                    WorkerMsg::ResetLastText(txt) => {
+                        last_sent = txt;
+                        unreadable_streak = 0;
+                    }
+                    WorkerMsg::ClearTarget => {
+                        active_target = None;
+                        last_sent = None;
+                        watching = false;
+                        unreadable_streak = 0;
+                        unreadable_notified = false;
+                    }
+                    WorkerMsg::Shutdown => {
+                        should_quit = true;
+                        break;
+                    }
+                }
+            }
+            if should_quit {
+                break;
+            }
+
+            if watching {
+                if let (Some(target), Some(uia_ref)) = (active_target.as_mut(), uia.as_ref()) {
+                    match target.read_text(uia_ref) {
+                        TargetPollOutcome::Text(txt) => {
+                            unreadable_streak = 0;
+                            unreadable_notified = false;
+                            if last_sent.as_ref() != Some(&txt) {
+                                last_sent = Some(txt.clone());
+                                let _ = text_tx.send(TargetTextEvent::Text(txt));
+                                worker_repaint();
+                            }
+                        }
+                        TargetPollOutcome::Unreadable => {
+                            unreadable_streak = unreadable_streak.saturating_add(1);
+                            if unreadable_streak >= 3 && !unreadable_notified {
+                                unreadable_notified = true;
+                                let _ = text_tx.send(TargetTextEvent::Unreadable);
+                                worker_repaint();
+                            }
+                        }
+                        TargetPollOutcome::TargetClosed => {
+                            active_target = None;
+                            watching = false;
+                            let _ = text_tx.send(TargetTextEvent::TargetClosed);
+                            worker_repaint();
+                        }
+                    }
                 }
             }
         }
     });
 
     let initial_enabled = enabled.load(Ordering::Relaxed);
-    let _ = HOOK_STATE.set(HookState { enabled, click_tx });
+    let _ = HOOK_STATE.set(HookState {
+        enabled,
+        active_target_hwnd: active_target_hwnd.clone(),
+        worker_tx: worker_tx.clone(),
+        export_tx,
+        export_wake: repaint_wake,
+    });
 
     std::thread::spawn(move || unsafe {
         let tid = GetCurrentThreadId();
@@ -96,6 +314,7 @@ pub fn spawn_hook_thread(
         } else {
             None
         };
+        let mut current_kb_hook: Option<HHOOK> = None;
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -113,6 +332,22 @@ pub fn spawn_hook_thread(
                 }
                 continue;
             }
+            if msg.message == WM_APP_SET_KB_HOOK {
+                let want_kb = msg.wParam.0 != 0;
+                if want_kb && current_kb_hook.is_none() {
+                    match SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0)
+                    {
+                        Ok(h) => current_kb_hook = Some(h),
+                        Err(e) => tracing::warn!("Không thể đăng ký WH_KEYBOARD_LL hook: {e}"),
+                    }
+                } else if !want_kb {
+                    SWALLOW_NEXT_RETURN_UP.store(false, Ordering::SeqCst);
+                    if let Some(h) = current_kb_hook.take() {
+                        let _ = UnhookWindowsHookEx(h);
+                    }
+                }
+                continue;
+            }
             if msg.message == WM_APP_QUIT_HOOK {
                 break;
             }
@@ -123,6 +358,14 @@ pub fn spawn_hook_thread(
         if let Some(h) = current_hook.take() {
             let _ = UnhookWindowsHookEx(h);
         }
+        if let Some(h) = current_kb_hook.take() {
+            let _ = UnhookWindowsHookEx(h);
+        }
         HOOK_THREAD_ID.store(0, Ordering::SeqCst);
     });
+
+    TargetSyncController {
+        worker_tx,
+        active_target_hwnd,
+    }
 }

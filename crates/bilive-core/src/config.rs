@@ -266,6 +266,8 @@ pub struct AppConfig {
     pub editor_font_size: f32,
     /// Tỉ lệ chiều cao giữa ô nhập tiếng Việt và ô bản dịch (kéo cạnh ở giữa để chỉnh).
     pub editor_split_ratio: f32,
+    /// Ẩn ô nhập tiếng Việt để đọc và đồng bộ trực tiếp từ ô nhập liệu của ứng dụng đích.
+    pub hide_vi_input: bool,
     /// Optional legacy field from v0.1.0; migrated automatically when loaded.
     #[serde(skip_serializing)]
     pub provider: Option<LegacyProviderConfig>,
@@ -288,6 +290,7 @@ impl Default for AppConfig {
             start_in_tray: true,
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             editor_split_ratio: DEFAULT_EDITOR_SPLIT_RATIO,
+            hide_vi_input: false,
             provider: None,
         }
     }
@@ -441,6 +444,7 @@ mod tests {
     fn old_config_without_include_source_defaults_to_true() {
         let cfg: AppConfig = toml::from_str("enabled = true\n").unwrap();
         assert!(cfg.include_source);
+        assert!(!cfg.hide_vi_input);
     }
 
     #[test]

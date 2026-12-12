@@ -11,15 +11,18 @@ use bilive_core::config::{
     MAX_EDITOR_FONT_SIZE, MAX_EDITOR_SPLIT_RATIO, MIN_EDITOR_FONT_SIZE, MIN_EDITOR_SPLIT_RATIO,
 };
 use bilive_core::engine::{TranslateRequest, TranslatorEngine};
-use bilive_core::formatter::format_bilingual;
+use bilive_core::formatter::{
+    compose_with_baseline, extract_new_after_baseline, format_bilingual,
+};
 use bilive_core::history::TranslationHistory;
 use bilive_core::providers::build_provider;
 use bilive_core::providers::google_web::GoogleWebBridge;
 use bilive_core::{OutputMode, TargetLanguage, Tone};
 use bilive_win32::{
     centered_pos_on_cursor_monitor, copy_to_clipboard, hide_window_win32, is_autostart_enabled,
-    local_time_label, paste_into_target, secret_store_available, set_autostart,
-    shutdown_mouse_hook, wake_and_focus_window, TargetInputContext,
+    local_time_label, paste_into_target, replace_target_text, secret_store_available,
+    set_autostart, shutdown_mouse_hook, wake_and_focus_window, wake_window_no_activate,
+    TargetInputContext, TargetSyncController, TargetTextEvent,
 };
 use eframe::egui;
 use std::collections::HashMap;
@@ -32,6 +35,8 @@ use std::time::{Duration, Instant};
 const MIN_EDITOR_BOX_H: f32 = 68.0;
 const MAX_EDITOR_AUTO_BOX_H: f32 = 380.0;
 const WINDOW_CHROME_H: f32 = 140.0;
+const COMPACT_CHROME_H: f32 = 158.0;
+const MIN_COMPACT_WIN_H: f32 = 228.0;
 
 pub struct TranslationResultMsg {
     pub seq: u64,
@@ -52,9 +57,13 @@ pub struct BiLiveApp {
     config: AppConfig,
     enabled_flag: Arc<AtomicBool>,
     visible_flag: Arc<AtomicBool>,
+    hide_vi_flag: Arc<AtomicBool>,
     allow_quit: Arc<AtomicBool>,
     popup_size: Arc<Mutex<(f32, f32)>>,
     trigger_rx: Receiver<TargetInputContext>,
+    target_text_rx: Receiver<TargetTextEvent>,
+    export_hotkey_rx: Receiver<()>,
+    target_sync: TargetSyncController,
     tray_rx: Receiver<NativeTrayAction>,
     tray_handle: Arc<TrayHandle>,
     result_rx: Receiver<TranslationResultMsg>,
@@ -87,6 +96,13 @@ pub struct BiLiveApp {
     confirm_clear_history: bool,
     focus_vi_next_frame: bool,
     target_ctx: Option<TargetInputContext>,
+    target_full_text: String,
+    target_baseline: String,
+    target_sync_new_only: bool,
+    target_unreadable: bool,
+    suppress_poll_until: Option<Instant>,
+    last_watching_state: bool,
+    last_intercept_hwnd: isize,
     vi_text: String,
     translated_text: String,
     status_text: String,
@@ -120,9 +136,13 @@ impl BiLiveApp {
         config: AppConfig,
         enabled_flag: Arc<AtomicBool>,
         visible_flag: Arc<AtomicBool>,
+        hide_vi_flag: Arc<AtomicBool>,
         allow_quit: Arc<AtomicBool>,
         popup_size: Arc<Mutex<(f32, f32)>>,
         trigger_rx: Receiver<TargetInputContext>,
+        target_text_rx: Receiver<TargetTextEvent>,
+        export_hotkey_rx: Receiver<()>,
+        target_sync: TargetSyncController,
         tray_rx: Receiver<NativeTrayAction>,
         tray_handle: Arc<TrayHandle>,
         runtime: tokio::runtime::Handle,
@@ -149,9 +169,13 @@ impl BiLiveApp {
             config,
             enabled_flag,
             visible_flag,
+            hide_vi_flag,
             allow_quit,
             popup_size,
             trigger_rx,
+            target_text_rx,
+            export_hotkey_rx,
+            target_sync,
             tray_rx,
             tray_handle,
             result_rx,
@@ -182,6 +206,13 @@ impl BiLiveApp {
             confirm_clear_history: false,
             focus_vi_next_frame: false,
             target_ctx: None,
+            target_full_text: String::new(),
+            target_baseline: String::new(),
+            target_sync_new_only: false,
+            target_unreadable: false,
+            suppress_poll_until: None,
+            last_watching_state: false,
+            last_intercept_hwnd: 0,
             vi_text: String::new(),
             translated_text: String::new(),
             status_text: "Sẵn sàng (Ctrl+Shift+Click vào ô nhập liệu)".to_string(),
@@ -207,11 +238,77 @@ impl BiLiveApp {
         }
     }
 
+    fn sync_target_hooks(&mut self) {
+        self.hide_vi_flag
+            .store(self.config.hide_vi_input, Ordering::Relaxed);
+        let in_composer = self.visible && !self.show_settings && !self.show_history;
+        let active_sync = in_composer && self.config.hide_vi_input && self.target_ctx.is_some();
+        if active_sync != self.last_watching_state {
+            self.last_watching_state = active_sync;
+            self.target_sync.set_watching(active_sync);
+        }
+        let intercept_hwnd = if active_sync && self.config.enabled {
+            self.target_ctx.as_ref().map(|t| t.hwnd).unwrap_or(0)
+        } else {
+            0
+        };
+        if intercept_hwnd != self.last_intercept_hwnd {
+            self.last_intercept_hwnd = intercept_hwnd;
+            self.target_sync
+                .set_intercept_ctrl_enter_hwnd(intercept_hwnd);
+        }
+    }
+
+    fn recompute_vi_from_target(&mut self, ctx: &egui::Context) {
+        let effective = if self.target_sync_new_only {
+            extract_new_after_baseline(&self.target_full_text, &mut self.target_baseline)
+        } else {
+            self.target_full_text.clone()
+        };
+        self.manual_override = false;
+        self.dirty_since = None;
+        if effective != self.vi_text {
+            let mask = script_mask(&effective);
+            self.add_script_fonts(ctx, mask);
+            self.vi_text = effective;
+            if self.vi_text.trim().is_empty() {
+                self.cancel_translation();
+                self.translated_text.clear();
+                self.status_text = if self.target_sync_new_only {
+                    "Chờ gõ thêm tiếng Việt ở ô đích...".to_string()
+                } else {
+                    "Đang đồng bộ ô đích".to_string()
+                };
+            } else {
+                self.trigger_translation(ctx);
+            }
+        }
+    }
+
+    fn on_toggle_hide_vi_input(&mut self, ctx: &egui::Context) {
+        self.persist_config();
+        self.sync_target_hooks();
+        if self.config.hide_vi_input {
+            if let Some(target) = &self.target_ctx {
+                if !target.can_read_text {
+                    self.target_unreadable = true;
+                }
+                if !self.target_full_text.is_empty() {
+                    self.recompute_vi_from_target(ctx);
+                }
+            }
+        } else {
+            self.target_unreadable = false;
+            self.focus_vi_next_frame = true;
+        }
+    }
+
     fn show_window(
         &mut self,
         ctx: &egui::Context,
         logical_pos: Option<(f32, f32)>,
         phys_pos: Option<(i32, i32)>,
+        steal_focus: bool,
     ) {
         self.visible = true;
         self.hide_after_first_frame = false;
@@ -219,9 +316,14 @@ impl BiLiveApp {
         if let Some((lx, ly)) = logical_pos {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(lx, ly)));
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        wake_and_focus_window(self.bilive_hwnd, phys_pos);
+        if steal_focus {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            wake_and_focus_window(self.bilive_hwnd, phys_pos);
+        } else {
+            wake_window_no_activate(self.bilive_hwnd, phys_pos);
+        }
+        self.sync_target_hooks();
     }
 
     fn hide_window(&mut self, ctx: &egui::Context) {
@@ -229,6 +331,7 @@ impl BiLiveApp {
         self.visible_flag.store(false, Ordering::Relaxed);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         hide_window_win32(self.bilive_hwnd);
+        self.sync_target_hooks();
     }
 
     fn persist_config(&mut self) {
@@ -518,14 +621,36 @@ impl BiLiveApp {
             return;
         }
         self.hide_window(ctx);
-        match paste_into_target(hwnd, &combined) {
-            Ok(()) => {
-                self.clear_draft();
-                self.status_text = "Đã xuất song ngữ & copy vào clipboard ✓".to_string();
+        if self.config.hide_vi_input {
+            let final_target = compose_with_baseline(
+                &self.target_baseline,
+                &combined,
+                self.target_sync_new_only,
+            );
+            match replace_target_text(hwnd, &final_target, Some(&combined)) {
+                Ok(()) => {
+                    self.clear_draft();
+                    self.target_full_text.clear();
+                    self.target_baseline.clear();
+                    self.target_sync_new_only = false;
+                    self.target_sync.clear_target();
+                    self.status_text = "Đã thay thế bản dịch & copy vào clipboard ✓".to_string();
+                }
+                Err(e) => {
+                    self.show_window(ctx, None, None, false);
+                    self.status_text = format!("Lỗi dán (giữ nguyên nháp): {e}");
+                }
             }
-            Err(e) => {
-                self.show_window(ctx, None, None);
-                self.status_text = format!("Lỗi dán (giữ nguyên nháp): {e}");
+        } else {
+            match paste_into_target(hwnd, &combined) {
+                Ok(()) => {
+                    self.clear_draft();
+                    self.status_text = "Đã xuất song ngữ & copy vào clipboard ✓".to_string();
+                }
+                Err(e) => {
+                    self.show_window(ctx, None, None, true);
+                    self.status_text = format!("Lỗi dán (giữ nguyên nháp): {e}");
+                }
             }
         }
     }
@@ -603,13 +728,13 @@ impl eframe::App for BiLiveApp {
                 NativeTrayAction::OpenComposer => {
                     self.show_settings = false;
                     self.show_history = false;
-                    self.focus_vi_next_frame = true;
-                    self.show_window(ctx, pos, None);
+                    self.focus_vi_next_frame = !self.config.hide_vi_input;
+                    self.show_window(ctx, pos, None, true);
                 }
                 NativeTrayAction::OpenSettings => {
                     self.show_settings = true;
                     self.show_history = false;
-                    self.show_window(ctx, pos, None);
+                    self.show_window(ctx, pos, None, true);
                     self.refresh_bridge_status(ctx);
                 }
                 NativeTrayAction::ResetSize => {
@@ -626,7 +751,7 @@ impl eframe::App for BiLiveApp {
                         480.0, 360.0,
                     )));
                     self.persist_config();
-                    self.show_window(ctx, pos, None);
+                    self.show_window(ctx, pos, None, true);
                 }
                 NativeTrayAction::EnabledChanged => {
                     self.persist_config();
@@ -645,16 +770,118 @@ impl eframe::App for BiLiveApp {
 
         // 2. Handle Ctrl+Shift+Click trigger on verified input fields
         while let Ok(target) = self.trigger_rx.try_recv() {
-            let (phys_x, phys_y, log_x, log_y) = compute_popup_position_from_metrics(
-                &target,
-                self.config.popup_width,
-                self.base_popup_height,
-            );
+            let h_hint = if self.config.hide_vi_input {
+                MIN_COMPACT_WIN_H
+            } else {
+                self.base_popup_height
+            };
+            let (phys_x, phys_y, log_x, log_y) =
+                compute_popup_position_from_metrics(&target, self.config.popup_width, h_hint);
+            let initial_opt = target.initial_text.clone();
+            let can_read = target.can_read_text;
             self.target_ctx = Some(target);
+            // Mặc định khi mở cửa sổ luôn là "Dịch toàn bộ chữ đang có trong ô".
+            self.target_sync_new_only = false;
+            self.target_unreadable = !can_read;
+            self.suppress_poll_until = None;
             self.show_settings = false;
             self.show_history = false;
-            self.focus_vi_next_frame = true;
-            self.show_window(ctx, Some((log_x, log_y)), Some((phys_x, phys_y)));
+
+            let init_text = initial_opt.unwrap_or_default();
+            self.target_full_text = init_text.clone();
+            self.target_baseline = init_text.clone();
+
+            if self.config.hide_vi_input {
+                self.focus_vi_next_frame = false;
+                self.cancel_translation();
+                self.cancel_rewrite();
+                self.dirty_since = None;
+                self.manual_override = false;
+                self.vi_text = init_text.clone();
+                if init_text.trim().is_empty() {
+                    self.translated_text.clear();
+                    self.status_text = if can_read {
+                        "Đang đồng bộ ô đích (gõ thẳng vào ứng dụng)".to_string()
+                    } else {
+                        "Lỗi: không đọc được ô nhập của ứng dụng này".to_string()
+                    };
+                } else {
+                    let mask = script_mask(&init_text);
+                    self.add_script_fonts(ctx, mask);
+                    self.trigger_translation(ctx);
+                }
+                self.show_window(ctx, Some((log_x, log_y)), Some((phys_x, phys_y)), false);
+            } else {
+                self.focus_vi_next_frame = true;
+                self.show_window(ctx, Some((log_x, log_y)), Some((phys_x, phys_y)), true);
+            }
+        }
+
+        // 2B. Handle live text updates polled from target input box (when hide_vi_input is on)
+        while let Ok(ev) = self.target_text_rx.try_recv() {
+            if !self.config.hide_vi_input {
+                continue;
+            }
+            match ev {
+                TargetTextEvent::Text(full_text) => {
+                    if let Some(until) = self.suppress_poll_until {
+                        if Instant::now() < until {
+                            continue;
+                        }
+                        self.suppress_poll_until = None;
+                    }
+                    self.target_unreadable = false;
+                    self.target_full_text = full_text.clone();
+                    let effective_vi = if self.target_sync_new_only {
+                        extract_new_after_baseline(&full_text, &mut self.target_baseline)
+                    } else {
+                        full_text
+                    };
+                    if effective_vi != self.vi_text {
+                        let mask = script_mask(&effective_vi);
+                        self.add_script_fonts(ctx, mask);
+                        self.vi_text = effective_vi;
+                        self.manual_override = false;
+                        if self.vi_text.trim().is_empty() {
+                            self.cancel_translation();
+                            self.dirty_since = None;
+                            self.translated_text.clear();
+                            self.status_text = if self.target_sync_new_only {
+                                "Chờ gõ thêm tiếng Việt ở ô đích...".to_string()
+                            } else {
+                                "Đang đồng bộ ô đích".to_string()
+                            };
+                        } else {
+                            self.dirty_since = Some(Instant::now());
+                            self.status_text =
+                                format!("Đang đọc ô đích · chờ {}ms...", self.config.debounce_ms);
+                            ctx.request_repaint_after(Duration::from_millis(
+                                self.config.debounce_ms,
+                            ));
+                        }
+                    }
+                }
+                TargetTextEvent::Unreadable => {
+                    self.target_unreadable = true;
+                    self.status_text =
+                        "Lỗi: không đọc được chữ từ ô nhập của ứng dụng này".to_string();
+                }
+                TargetTextEvent::TargetClosed => {
+                    self.target_ctx = None;
+                    self.status_text = "Cửa sổ đích đã đóng".to_string();
+                }
+            }
+        }
+
+        // 2C. Handle global Ctrl+Enter hotkey intercepted while user is typing in target app
+        while let Ok(()) = self.export_hotkey_rx.try_recv() {
+            if self.visible
+                && !self.show_settings
+                && !self.show_history
+                && self.config.hide_vi_input
+            {
+                self.export_and_paste(ctx);
+            }
         }
 
         // 3. Receive async translation, rewrite, connection test, model discovery & bridge status
@@ -681,10 +908,39 @@ impl eframe::App for BiLiveApp {
                     Ok(rewritten) => {
                         let mask = script_mask(&rewritten);
                         self.add_script_fonts(ctx, mask);
-                        self.vi_text = rewritten;
+                        self.vi_text = rewritten.clone();
                         self.manual_override = false;
                         self.dirty_since = None;
-                        self.status_text = "Đã viết lại tiếng Việt ✓".to_string();
+
+                        if self.config.hide_vi_input {
+                            if let Some(hwnd) =
+                                self.target_ctx.as_ref().map(|t| t.hwnd).filter(|&h| h != 0)
+                            {
+                                let next_full = compose_with_baseline(
+                                    &self.target_baseline,
+                                    &rewritten,
+                                    self.target_sync_new_only,
+                                );
+                                self.target_full_text = next_full.clone();
+                                self.target_sync.reset_last_text(Some(next_full.clone()));
+                                self.suppress_poll_until =
+                                    Some(Instant::now() + Duration::from_millis(450));
+                                match replace_target_text(hwnd, &next_full, None) {
+                                    Ok(()) => {
+                                        self.status_text =
+                                            "Đã viết lại & cập nhật ô đích ✓".to_string();
+                                    }
+                                    Err(e) => {
+                                        self.status_text =
+                                            format!("Lỗi cập nhật ô đích sau viết lại: {e}");
+                                    }
+                                }
+                            } else {
+                                self.status_text = "Đã viết lại tiếng Việt ✓".to_string();
+                            }
+                        } else {
+                            self.status_text = "Đã viết lại tiếng Việt ✓".to_string();
+                        }
                         self.trigger_translation(ctx);
                     }
                     Err(err) => {
@@ -751,7 +1007,7 @@ impl eframe::App for BiLiveApp {
             }
         }
 
-        // 5. Track manual window resize (ignore programmatic auto-height adjustments)
+        // 5. Track manual window resize (ignore programmatic auto-height adjustments & compact mode)
         if self.visible {
             let rect = ctx.screen_rect();
             if rect.width() >= 200.0 && rect.height() >= 150.0 {
@@ -764,16 +1020,23 @@ impl eframe::App for BiLiveApp {
                     .last_auto_height
                     .map(|ah| (rect.height() - ah).abs() <= 5.0)
                     .unwrap_or(false);
-                if h_changed && !matches_auto && !self.show_settings && !self.show_history {
+                if h_changed
+                    && !matches_auto
+                    && !self.show_settings
+                    && !self.show_history
+                    && !self.config.hide_vi_input
+                {
                     self.base_popup_height = rect.height().max(260.0);
                     self.config.popup_height = self.base_popup_height;
                     self.last_auto_height = None;
                 }
                 if let Ok(mut g) = self.popup_size.lock() {
-                    *g = (self.config.popup_width, rect.height().max(260.0));
+                    *g = (self.config.popup_width, rect.height().max(185.0));
                 }
             }
         }
+
+        self.sync_target_hooks();
 
         // Cửa sổ đang ẩn (chạy dưới khay): không dựng giao diện, tránh tốn CPU vô ích.
         if !self.visible && !self.hide_after_first_frame {
@@ -832,7 +1095,7 @@ impl eframe::App for BiLiveApp {
                 if !self.show_settings && !self.show_history {
                     // Ngôn ngữ & Kiểu xuất được đưa lên thanh Header
                     egui::ComboBox::from_id_salt("lang_combo")
-                        .width(92.0)
+                        .width(84.0)
                         .selected_text(self.config.target_lang.display_name())
                         .show_ui(ui, |ui| {
                             for &lang in TargetLanguage::ALL {
@@ -851,7 +1114,7 @@ impl eframe::App for BiLiveApp {
                         });
 
                     egui::ComboBox::from_id_salt("mode_combo")
-                        .width(92.0)
+                        .width(78.0)
                         .selected_text(output_mode_short_label(self.config.output_mode))
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
@@ -930,6 +1193,21 @@ impl eframe::App for BiLiveApp {
                     let wand_resp = wand_resp.on_hover_text(wand_tip);
                     if rewrite_enabled && wand_resp.clicked() {
                         self.trigger_rewrite(ctx);
+                    }
+
+                    // Nút bật/tắt nhanh chế độ Ẩn ô tiếng Việt (gõ thẳng ở ô đích)
+                    let hide_btn = egui::Button::new(
+                        egui::RichText::new("Ẩn ô Việt").small(),
+                    )
+                    .selected(self.config.hide_vi_input);
+                    let hide_tip = if self.config.hide_vi_input {
+                        "Đang bật: Ẩn ô tiếng Việt, đọc trực tiếp từ ô nhập liệu đích.\nBấm để hiện lại ô nhập tiếng Việt trên BiLive."
+                    } else {
+                        "Bấm để ẩn ô nhập tiếng Việt và lấy dữ liệu trực tiếp từ ô nhập liệu của ứng dụng đích."
+                    };
+                    if ui.add(hide_btn).on_hover_text(hide_tip).clicked() {
+                        self.config.hide_vi_input = !self.config.hide_vi_input;
+                        self.on_toggle_hide_vi_input(ctx);
                     }
                 } else {
                     ui.separator();
@@ -1012,229 +1290,357 @@ impl eframe::App for BiLiveApp {
             ui.add_space(2.0);
 
             if self.show_settings {
+                desired_composer_win_h = Some(self.base_popup_height.max(400.0));
                 self.render_settings(ctx, ui);
-                return;
-            }
-            if self.show_history {
+            } else if self.show_history {
+                desired_composer_win_h = Some(self.base_popup_height.max(380.0));
                 self.render_history(ctx, ui);
-                return;
-            }
-
-            let editor_font = egui::FontId::proportional(self.config.editor_font_size);
-            let avail_w = ui.available_width();
-            let wrap_width = (avail_w - 30.0).max(100.0);
-            let vi_needed = measure_editor_height(ui, &self.vi_text, &editor_font, wrap_width);
-            let tr_needed =
-                measure_editor_height(ui, &self.translated_text, &editor_font, wrap_width);
-
-            let split = self
-                .config
-                .editor_split_ratio
-                .clamp(MIN_EDITOR_SPLIT_RATIO, MAX_EDITOR_SPLIT_RATIO);
-            let base_avail_h = (self.base_popup_height - WINDOW_CHROME_H).max(MIN_EDITOR_BOX_H * 2.0);
-            let extra_vi = (vi_needed - base_avail_h * split).max(0.0);
-            let extra_tr = (tr_needed - base_avail_h * (1.0 - split)).max(0.0);
-            let max_win_h = self.max_auto_window_height().max(self.base_popup_height);
-            desired_composer_win_h = Some(
-                (self.base_popup_height + extra_vi + extra_tr)
-                    .clamp(self.base_popup_height, max_win_h),
-            );
-
-            let avail_h = (ui.available_height() - 102.0).max(MIN_EDITOR_BOX_H * 2.0);
-            let (vi_h, tr_h) = compute_box_heights(
-                avail_h,
-                base_avail_h,
-                vi_needed,
-                tr_needed,
-                split,
-                self.user_pinned_split,
-            );
-
-            // Step 4A: Vietnamese input card (+ đích đến & nút cỡ chữ)
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Nhập tiếng Việt")
-                        .strong()
-                        .size(12.5)
-                        .color(TEXT_SECONDARY),
-                );
-                if let Some(target) = &self.target_ctx {
-                    ui.label(
-                        egui::RichText::new(format!("→ {}", target.control_name))
-                            .small()
-                            .color(TEXT_MUTED),
-                    );
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let can_up = self.config.editor_font_size < MAX_EDITOR_FONT_SIZE;
-                    let can_down = self.config.editor_font_size > MIN_EDITOR_FONT_SIZE;
-                    if ui
-                        .add_enabled(can_up, egui::Button::new(" + ").small())
-                        .on_hover_text("Phóng to chữ (Ctrl + =)")
-                        .clicked()
-                    {
-                        self.change_editor_font(1.0);
-                    }
-                    ui.small(format!("{:.0} pt", self.config.editor_font_size));
-                    if ui
-                        .add_enabled(can_down, egui::Button::new(" − ").small())
-                        .on_hover_text("Thu nhỏ chữ (Ctrl + −)")
-                        .clicked()
-                    {
-                        self.change_editor_font(-1.0);
-                    }
-                    ui.small("Cỡ chữ:");
-                });
-            });
-            let vi_resp = editor_card_frame(false, self.vi_focused)
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("vi_editor_scroll")
-                        .max_height((vi_h - 12.0).max(48.0))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.add_sized(
-                                [ui.available_width(), (vi_h - 12.0).max(48.0)],
-                                egui::TextEdit::multiline(&mut self.vi_text)
-                                    .frame(false)
-                                    .font(editor_font.clone())
-                                    .hint_text("Gõ tiếng Việt tại đây..."),
-                            )
-                        })
-                        .inner
-                })
-                .inner;
-            self.vi_focused = vi_resp.has_focus();
-            if self.focus_vi_next_frame {
-                vi_resp.request_focus();
-                self.focus_vi_next_frame = false;
-            }
-            if vi_resp.changed() {
-                let mask = script_mask(&self.vi_text);
-                self.add_script_fonts(ctx, mask);
-                self.manual_override = false;
-                self.dirty_since = Some(Instant::now());
-                self.status_text = format!("Chờ ngừng gõ ({}ms)...", self.config.debounce_ms);
-                ctx.request_repaint_after(Duration::from_millis(self.config.debounce_ms));
-            }
-
-            // Draggable horizontal divider between the 2 text cards
-            let (split_rect, split_resp) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), 10.0),
-                egui::Sense::click_and_drag(),
-            );
-            if split_resp.hovered() || split_resp.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-            }
-            let line_color = if split_resp.dragged() {
-                ACCENT
-            } else if split_resp.hovered() {
-                TEXT_MUTED
             } else {
-                crate::theme::BORDER_SUBTLE
-            };
-            let cy = split_rect.center().y;
-            ui.painter().line_segment(
-                [egui::pos2(split_rect.left(), cy), egui::pos2(split_rect.right(), cy)],
-                egui::Stroke::new(1.0_f32, line_color),
-            );
-            let grip = egui::Rect::from_center_size(split_rect.center(), egui::vec2(44.0, 3.5));
-            ui.painter().rect_filled(grip, 1.75, line_color);
+                let editor_font = egui::FontId::proportional(self.config.editor_font_size);
+                let avail_w = ui.available_width();
+                let wrap_width = (avail_w - 32.0).max(100.0);
+                let max_win_h = self.max_auto_window_height().max(self.base_popup_height);
 
-            if split_resp.double_clicked() {
-                self.config.editor_split_ratio = DEFAULT_EDITOR_SPLIT_RATIO;
-                self.user_pinned_split = false;
-                self.persist_config();
-            } else if split_resp.dragged() {
-                let delta_y = split_resp.drag_delta().y;
-                if delta_y.abs() > 0.01 {
-                    let max_vi = (avail_h - MIN_EDITOR_BOX_H).max(MIN_EDITOR_BOX_H);
-                    let next_vi = (vi_h + delta_y).clamp(MIN_EDITOR_BOX_H, max_vi);
-                    self.config.editor_split_ratio = (next_vi / avail_h)
-                        .clamp(MIN_EDITOR_SPLIT_RATIO, MAX_EDITOR_SPLIT_RATIO);
-                    self.user_pinned_split = true;
-                }
-            }
-            if split_resp.drag_stopped() {
-                self.persist_config();
-            }
-            split_resp.on_hover_text("Kéo lên/xuống để đổi chiều cao 2 ô (nhấp đúp để cân bằng)");
-
-            // Step 4B: Real-time translation output card
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Bản dịch real-time")
-                        .strong()
-                        .size(12.5)
-                        .color(TEXT_SECONDARY),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(&self.status_text)
-                            .small()
-                            .color(status_color(&self.status_text)),
-                    );
-                });
-            });
-            let tr_resp = editor_card_frame(true, self.tr_focused)
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("tr_editor_scroll")
-                        .max_height((tr_h - 12.0).max(48.0))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.add_sized(
-                                [ui.available_width(), (tr_h - 12.0).max(48.0)],
-                                egui::TextEdit::multiline(&mut self.translated_text)
-                                    .frame(false)
-                                    .font(editor_font)
-                                    .hint_text("Bản dịch tự động hiển thị tại đây..."),
-                            )
-                        })
-                        .inner
-                })
-                .inner;
-            self.tr_focused = tr_resp.has_focus();
-            if tr_resp.changed() {
-                self.manual_override = true;
-                self.status_text = "Đã sửa tay".to_string();
-            }
-
-            ui.add_space(6.0);
-
-            // Footer: Gồm văn bản gốc (+ Văn phong nếu LLM) bên trái; Xóa & Xuất kết quả bên phải
-            ui.horizontal(|ui| {
-                if ui
-                    .checkbox(&mut self.config.include_source, "Gồm văn bản gốc")
-                    .on_hover_text("Bật: xuất cả tiếng Việt + bản dịch. Tắt: chỉ xuất bản dịch.")
-                    .changed()
-                {
-                    self.persist_config();
-                }
-
-                if self.config.active_provider.supports_tone()
-                    && ui
-                        .button(self.config.tone.label())
-                        .on_hover_text("Đổi văn phong dịch & viết lại (Thân mật / Lịch sự)")
-                        .clicked()
-                {
-                    self.config.tone = match self.config.tone {
-                        Tone::Casual => Tone::Formal,
-                        Tone::Formal => Tone::Casual,
+                if self.config.hide_vi_input {
+                    let extra_banner_h = if self.target_unreadable && self.target_ctx.is_some() {
+                        26.0
+                    } else {
+                        0.0
                     };
-                    self.manual_override = false;
-                    self.trigger_translation(ctx);
+                    let max_compact_box_h =
+                        (max_win_h - COMPACT_CHROME_H - extra_banner_h).max(MAX_EDITOR_AUTO_BOX_H);
+                    let tr_needed = measure_editor_height_capped(
+                        ui,
+                        &self.translated_text,
+                        &editor_font,
+                        wrap_width,
+                        max_compact_box_h,
+                    );
+                    desired_composer_win_h = Some(
+                        (tr_needed + COMPACT_CHROME_H + extra_banner_h)
+                            .clamp(MIN_COMPACT_WIN_H + extra_banner_h, max_win_h),
+                    );
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Bản dịch real-time")
+                                .strong()
+                                .size(12.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                        if let Some(target) = &self.target_ctx {
+                            let short_name = truncate_label(&target.control_name, 16);
+                            ui.label(
+                                egui::RichText::new(format!("→ {short_name}"))
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            )
+                            .on_hover_text(&target.control_name);
+                        } else {
+                            ui.label(
+                                egui::RichText::new("(Chờ Ctrl+Shift+Click ô đích)")
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+
+                        if self.target_ctx.is_some() {
+                            let scope_label = if self.target_sync_new_only {
+                                "Chỉ phần mới"
+                            } else {
+                                "Toàn bộ ô"
+                            };
+                            let scope_tip = if self.target_sync_new_only {
+                                "Đang dịch chỉ phần gõ thêm từ lúc mở BiLive.\nBấm để chuyển sang dịch toàn bộ chữ đang có trong ô."
+                            } else {
+                                "Mặc định: dịch toàn bộ chữ đang có trong ô đích.\nBấm để chỉ dịch phần gõ thêm từ lúc mở BiLive."
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new(scope_label).small())
+                                        .selected(self.target_sync_new_only),
+                                )
+                                .on_hover_text(scope_tip)
+                                .clicked()
+                            {
+                                self.target_sync_new_only = !self.target_sync_new_only;
+                                if self.target_sync_new_only
+                                    && self.target_baseline.is_empty()
+                                    && !self.target_full_text.is_empty()
+                                {
+                                    self.target_baseline = self.target_full_text.clone();
+                                }
+                                self.recompute_vi_from_target(ctx);
+                            }
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.render_font_size_controls(ui);
+                        });
+                    });
+
+                    if self.target_unreadable && self.target_ctx.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Ứng dụng đích chặn đọc chữ tự động (UIA).",
+                                )
+                                .small()
+                                .color(crate::theme::STATUS_ERR),
+                            );
+                            if ui.small_button("Hiện lại ô tiếng Việt").clicked() {
+                                self.config.hide_vi_input = false;
+                                self.on_toggle_hide_vi_input(ctx);
+                            }
+                        });
+                    }
+
+                    let tr_h = (ui.available_height() - 68.0).max(MIN_EDITOR_BOX_H);
+                    let tr_hint = if self.target_ctx.is_none() {
+                        "Ctrl+Shift+Click vào ô nhập liệu đích rồi gõ tiếng Việt tại đó..."
+                    } else {
+                        "Đang theo dõi ô đích — hãy gõ tiếng Việt trực tiếp vào ứng dụng..."
+                    };
+                    let tr_resp = editor_card_frame(true, self.tr_focused)
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("tr_editor_scroll")
+                                .max_height((tr_h - 12.0).max(48.0))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.add_sized(
+                                        [ui.available_width(), (tr_h - 12.0).max(48.0)],
+                                        egui::TextEdit::multiline(&mut self.translated_text)
+                                            .frame(false)
+                                            .font(editor_font)
+                                            .hint_text(tr_hint),
+                                    )
+                                })
+                                .inner
+                        })
+                        .inner;
+                    self.tr_focused = tr_resp.has_focus();
+                    if tr_resp.changed() {
+                        self.manual_override = true;
+                        self.status_text = "Đã sửa tay".to_string();
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(&self.status_text)
+                                .small()
+                                .color(status_color(&self.status_text)),
+                        );
+                    });
+                } else {
+                    let vi_needed =
+                        measure_editor_height(ui, &self.vi_text, &editor_font, wrap_width);
+                    let tr_needed =
+                        measure_editor_height(ui, &self.translated_text, &editor_font, wrap_width);
+
+                    let split = self
+                        .config
+                        .editor_split_ratio
+                        .clamp(MIN_EDITOR_SPLIT_RATIO, MAX_EDITOR_SPLIT_RATIO);
+                    let base_avail_h =
+                        (self.base_popup_height - WINDOW_CHROME_H).max(MIN_EDITOR_BOX_H * 2.0);
+                    let extra_vi = (vi_needed - base_avail_h * split).max(0.0);
+                    let extra_tr = (tr_needed - base_avail_h * (1.0 - split)).max(0.0);
+                    desired_composer_win_h = Some(
+                        (self.base_popup_height + extra_vi + extra_tr)
+                            .clamp(self.base_popup_height, max_win_h),
+                    );
+
+                    let avail_h = (ui.available_height() - 102.0).max(MIN_EDITOR_BOX_H * 2.0);
+                    let (vi_h, tr_h) = compute_box_heights(
+                        avail_h,
+                        base_avail_h,
+                        vi_needed,
+                        tr_needed,
+                        split,
+                        self.user_pinned_split,
+                    );
+
+                    // Step 4A: Vietnamese input card (+ đích đến & nút cỡ chữ)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Nhập tiếng Việt")
+                                .strong()
+                                .size(12.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                        if let Some(target) = &self.target_ctx {
+                            ui.label(
+                                egui::RichText::new(format!("→ {}", target.control_name))
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.render_font_size_controls(ui);
+                        });
+                    });
+                    let vi_resp = editor_card_frame(false, self.vi_focused)
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("vi_editor_scroll")
+                                .max_height((vi_h - 12.0).max(48.0))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.add_sized(
+                                        [ui.available_width(), (vi_h - 12.0).max(48.0)],
+                                        egui::TextEdit::multiline(&mut self.vi_text)
+                                            .frame(false)
+                                            .font(editor_font.clone())
+                                            .hint_text("Gõ tiếng Việt tại đây..."),
+                                    )
+                                })
+                                .inner
+                        })
+                        .inner;
+                    self.vi_focused = vi_resp.has_focus();
+                    if self.focus_vi_next_frame {
+                        vi_resp.request_focus();
+                        self.focus_vi_next_frame = false;
+                    }
+                    if vi_resp.changed() {
+                        let mask = script_mask(&self.vi_text);
+                        self.add_script_fonts(ctx, mask);
+                        self.manual_override = false;
+                        self.dirty_since = Some(Instant::now());
+                        self.status_text =
+                            format!("Chờ ngừng gõ ({}ms)...", self.config.debounce_ms);
+                        ctx.request_repaint_after(Duration::from_millis(self.config.debounce_ms));
+                    }
+
+                    // Draggable horizontal divider between the 2 text cards
+                    let (split_rect, split_resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 10.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if split_resp.hovered() || split_resp.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    }
+                    let line_color = if split_resp.dragged() {
+                        ACCENT
+                    } else if split_resp.hovered() {
+                        TEXT_MUTED
+                    } else {
+                        crate::theme::BORDER_SUBTLE
+                    };
+                    let cy = split_rect.center().y;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(split_rect.left(), cy),
+                            egui::pos2(split_rect.right(), cy),
+                        ],
+                        egui::Stroke::new(1.0_f32, line_color),
+                    );
+                    let grip =
+                        egui::Rect::from_center_size(split_rect.center(), egui::vec2(44.0, 3.5));
+                    ui.painter().rect_filled(grip, 1.75, line_color);
+
+                    if split_resp.double_clicked() {
+                        self.config.editor_split_ratio = DEFAULT_EDITOR_SPLIT_RATIO;
+                        self.user_pinned_split = false;
+                        self.persist_config();
+                    } else if split_resp.dragged() {
+                        let delta_y = split_resp.drag_delta().y;
+                        if delta_y.abs() > 0.01 {
+                            let max_vi = (avail_h - MIN_EDITOR_BOX_H).max(MIN_EDITOR_BOX_H);
+                            let next_vi = (vi_h + delta_y).clamp(MIN_EDITOR_BOX_H, max_vi);
+                            self.config.editor_split_ratio = (next_vi / avail_h)
+                                .clamp(MIN_EDITOR_SPLIT_RATIO, MAX_EDITOR_SPLIT_RATIO);
+                            self.user_pinned_split = true;
+                        }
+                    }
+                    if split_resp.drag_stopped() {
+                        self.persist_config();
+                    }
+                    split_resp.on_hover_text(
+                        "Kéo lên/xuống để đổi chiều cao 2 ô (nhấp đúp để cân bằng)",
+                    );
+
+                    // Step 4B: Real-time translation output card
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Bản dịch real-time")
+                                .strong()
+                                .size(12.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(&self.status_text)
+                                    .small()
+                                    .color(status_color(&self.status_text)),
+                            );
+                        });
+                    });
+                    let tr_resp = editor_card_frame(true, self.tr_focused)
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("tr_editor_scroll")
+                                .max_height((tr_h - 12.0).max(48.0))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.add_sized(
+                                        [ui.available_width(), (tr_h - 12.0).max(48.0)],
+                                        egui::TextEdit::multiline(&mut self.translated_text)
+                                            .frame(false)
+                                            .font(editor_font)
+                                            .hint_text("Bản dịch tự động hiển thị tại đây..."),
+                                    )
+                                })
+                                .inner
+                        })
+                        .inner;
+                    self.tr_focused = tr_resp.has_focus();
+                    if tr_resp.changed() {
+                        self.manual_override = true;
+                        self.status_text = "Đã sửa tay".to_string();
+                    }
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(primary_button("Xuất kết quả (Ctrl+Enter)")).clicked() {
-                        self.export_and_paste(ctx);
+                ui.add_space(6.0);
+
+                // Footer: Gồm văn bản gốc (+ Văn phong nếu LLM) bên trái; Xóa & Xuất kết quả bên phải
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut self.config.include_source, "Gồm văn bản gốc")
+                        .on_hover_text(
+                            "Bật: xuất cả tiếng Việt + bản dịch. Tắt: chỉ xuất bản dịch.",
+                        )
+                        .changed()
+                    {
+                        self.persist_config();
                     }
-                    if ui.button("Xóa").clicked() {
-                        self.clear_draft();
+
+                    if self.config.active_provider.supports_tone()
+                        && ui
+                            .button(self.config.tone.label())
+                            .on_hover_text("Đổi văn phong dịch & viết lại (Thân mật / Lịch sự)")
+                            .clicked()
+                    {
+                        self.config.tone = match self.config.tone {
+                            Tone::Casual => Tone::Formal,
+                            Tone::Formal => Tone::Casual,
+                        };
+                        self.manual_override = false;
+                        self.trigger_translation(ctx);
                     }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(primary_button("Xuất kết quả (Ctrl+Enter)")).clicked() {
+                            self.export_and_paste(ctx);
+                        }
+                        if !self.config.hide_vi_input && ui.button("Xóa").clicked() {
+                            self.clear_draft();
+                        }
+                    });
                 });
-            });
+            }
         });
 
         if let Some(target_h) = desired_composer_win_h {
@@ -1254,6 +1660,27 @@ impl eframe::App for BiLiveApp {
 }
 
 impl BiLiveApp {
+    fn render_font_size_controls(&mut self, ui: &mut egui::Ui) {
+        let can_up = self.config.editor_font_size < MAX_EDITOR_FONT_SIZE;
+        let can_down = self.config.editor_font_size > MIN_EDITOR_FONT_SIZE;
+        if ui
+            .add_enabled(can_up, egui::Button::new(" + ").small())
+            .on_hover_text("Phóng to chữ (Ctrl + =)")
+            .clicked()
+        {
+            self.change_editor_font(1.0);
+        }
+        ui.small(format!("{:.0} pt", self.config.editor_font_size));
+        if ui
+            .add_enabled(can_down, egui::Button::new(" − ").small())
+            .on_hover_text("Thu nhỏ chữ (Ctrl + −)")
+            .clicked()
+        {
+            self.change_editor_font(-1.0);
+        }
+        ui.small("Cỡ chữ:");
+    }
+
     fn render_history(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("Lịch sử nhập liệu");
@@ -1391,6 +1818,11 @@ impl BiLiveApp {
             self.translated_text = entry.translated_text;
             self.config.target_lang = entry.target_lang;
             self.manual_override = true;
+            if self.config.hide_vi_input {
+                self.config.hide_vi_input = false;
+                self.persist_config();
+                self.sync_target_hooks();
+            }
             self.add_script_fonts(ctx, mask);
             self.show_history = false;
             self.focus_vi_next_frame = true;
@@ -1647,6 +2079,18 @@ impl BiLiveApp {
                     {
                         self.persist_config();
                     }
+                    if ui
+                        .checkbox(
+                            &mut self.config.hide_vi_input,
+                            "Ẩn ô nhập tiếng Việt (gõ trực tiếp ở ứng dụng đích)",
+                        )
+                        .on_hover_text(
+                            "Khi bật: BiLive chỉ hiện ô Bản dịch real-time và đọc chữ trực tiếp từ ô nhập liệu bạn đã Ctrl+Shift+Click.",
+                        )
+                        .changed()
+                    {
+                        self.on_toggle_hide_vi_input(ctx);
+                    }
                     if !self.startup_status.is_empty() {
                         ui.label(
                             egui::RichText::new(&self.startup_status)
@@ -1726,7 +2170,8 @@ impl BiLiveApp {
                                 ui.add_space(2.0);
                                 for line in [
                                     "• Ctrl+Shift+Click vào ô chat/email để mở khung dịch tại chỗ.",
-                                    "• Ctrl+Enter: Xuất & tự dán (kèm giữ kết quả ở Clipboard).",
+                                    "• Ẩn ô Việt: gõ thẳng ở app đích, chọn Toàn bộ ô / Chỉ phần mới.",
+                                    "• Ctrl+Enter: Xuất & dán/thay thế vào ô đích (giữ bản xuất ở Clipboard).",
                                     "• Esc / X: Ẩn xuống khay; Ctrl+H: Lịch sử; Ctrl+−/=: Cỡ chữ.",
                                     "• Tray: 1 click bật/tắt · kích đúp mở · chuột phải cài đặt/thoát.",
                                 ] {
@@ -1777,6 +2222,16 @@ impl BiLiveApp {
     }
 }
 
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 fn output_mode_short_label(mode: OutputMode) -> &'static str {
     match mode {
         OutputMode::ChatNewline => "Chat (---)",
@@ -1792,6 +2247,16 @@ fn measure_editor_height(
     font: &egui::FontId,
     wrap_width: f32,
 ) -> f32 {
+    measure_editor_height_capped(ui, text, font, wrap_width, MAX_EDITOR_AUTO_BOX_H)
+}
+
+fn measure_editor_height_capped(
+    ui: &egui::Ui,
+    text: &str,
+    font: &egui::FontId,
+    wrap_width: f32,
+    max_box_h: f32,
+) -> f32 {
     let measure_text = if text.is_empty() {
         " ".to_string()
     } else if text.ends_with('\n') {
@@ -1804,7 +2269,7 @@ fn measure_editor_height(
             .size()
             .y
     });
-    (text_h + 16.0).clamp(MIN_EDITOR_BOX_H, MAX_EDITOR_AUTO_BOX_H)
+    (text_h + 16.0).clamp(MIN_EDITOR_BOX_H, max_box_h.max(MIN_EDITOR_BOX_H))
 }
 
 fn compute_box_heights(
@@ -2026,6 +2491,8 @@ mod tests {
             work_bottom: 1620,
             monitor_dpi: 144, // 150% scaling -> logical 1920x1080
             control_name: "Subject".to_string(),
+            initial_text: None,
+            can_read_text: true,
         };
         let (px, py, lx, ly) = compute_popup_position_from_metrics(&target, 480.0, 360.0);
         assert!((lx - 200.0).abs() < 0.01);
@@ -2048,6 +2515,8 @@ mod tests {
             work_bottom: 1040,
             monitor_dpi: 96,
             control_name: "Chat".to_string(),
+            initial_text: None,
+            can_read_text: true,
         };
         let (px, py, lx, ly) = compute_popup_position_from_metrics(&target, 480.0, 360.0);
         assert!((lx - (-488.0)).abs() < 0.01);

@@ -1,5 +1,6 @@
 use crate::TargetInputContext;
-use windows::Win32::Foundation::{POINT, RECT};
+use windows::core::Interface;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -7,17 +8,19 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, UIA_ComboBoxControlTypeId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+    IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_ComboBoxControlTypeId,
     UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
     UIA_GroupControlTypeId, UIA_IsTextPatternAvailablePropertyId,
-    UIA_IsValuePatternAvailablePropertyId, UIA_PaneControlTypeId, UIA_ValueIsReadOnlyPropertyId,
-    UIA_CONTROLTYPE_ID, UIA_PROPERTY_ID,
+    UIA_IsValuePatternAvailablePropertyId, UIA_PaneControlTypeId, UIA_TextControlTypeId,
+    UIA_TextPatternId, UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId, UIA_CONTROLTYPE_ID,
+    UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetCursorInfo, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowThreadProcessId, LoadCursorW, WindowFromPoint, CURSORINFO, CURSOR_SHOWING, GA_ROOT,
-    GUITHREADINFO, IDC_IBEAM,
+    GetWindowThreadProcessId, IsWindow, LoadCursorW, WindowFromPoint, CURSORINFO, CURSOR_SHOWING,
+    GA_ROOT, GUITHREADINFO, IDC_IBEAM,
 };
 
 struct UiaProbeInfo {
@@ -30,6 +33,8 @@ struct UiaProbeInfo {
     is_readonly: bool,
     aria_role: String,
     framework_id: String,
+    automation_id: String,
+    class_name: String,
     rect: Option<RECT>,
     name: String,
 }
@@ -60,6 +65,14 @@ unsafe fn probe_element(el: &IUIAutomationElement) -> Option<UiaProbeInfo> {
         .CurrentFrameworkId()
         .map(|b| b.to_string())
         .unwrap_or_default();
+    let automation_id = el
+        .CurrentAutomationId()
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let class_name = el
+        .CurrentClassName()
+        .map(|b| b.to_string())
+        .unwrap_or_default();
     let rect = el.CurrentBoundingRectangle().ok();
     let name = el
         .CurrentName()
@@ -76,9 +89,19 @@ unsafe fn probe_element(el: &IUIAutomationElement) -> Option<UiaProbeInfo> {
         is_readonly,
         aria_role,
         framework_id,
+        automation_id,
+        class_name,
         rect,
         name,
     })
+}
+
+fn is_rich_input_info(info: &UiaProbeInfo) -> bool {
+    info.automation_id == "richInput"
+        || info
+            .class_name
+            .split_whitespace()
+            .any(|cls| cls == "rich-input")
 }
 
 fn classify_probe(info: &UiaProbeInfo, x: i32, y: i32, check_edit_bounds: bool) -> bool {
@@ -116,6 +139,9 @@ fn classify_probe(info: &UiaProbeInfo, x: i32, y: i32, check_edit_bounds: bool) 
         || ct == UIA_CustomControlTypeId
         || ct == UIA_PaneControlTypeId
     {
+        if is_rich_input_info(info) && !info.has_value {
+            return true;
+        }
         return (info.has_value || info.has_text) && !info.is_readonly;
     }
 
@@ -199,10 +225,177 @@ pub fn centered_pos_on_cursor_monitor(popup_w: f32, popup_h: f32) -> (i32, i32, 
     }
 }
 
+pub fn normalize_uia_text(raw: &str, strip_trailing_eod_cr: bool) -> String {
+    let trimmed_eod = if strip_trailing_eod_cr {
+        raw.strip_suffix("\r\n")
+            .or_else(|| raw.strip_suffix('\r'))
+            .unwrap_or(raw)
+    } else {
+        raw
+    };
+    trimmed_eod.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+unsafe fn collect_text_leaves(
+    walker: &IUIAutomationTreeWalker,
+    node: &IUIAutomationElement,
+    depth: u8,
+    out: &mut String,
+) {
+    let ct = node.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
+    if ct == UIA_TextControlTypeId {
+        if let Ok(unk) = node.GetCurrentPattern(UIA_TextPatternId) {
+            if let Ok(tp) = unk.cast::<IUIAutomationTextPattern>() {
+                if let Ok(range) = tp.DocumentRange() {
+                    if let Ok(val) = range.GetText(-1) {
+                        out.push_str(&normalize_uia_text(&val.to_string(), false));
+                        return;
+                    }
+                }
+            }
+        }
+        if let Ok(name) = node.CurrentName() {
+            out.push_str(&normalize_uia_text(&name.to_string(), false));
+        }
+        return;
+    }
+
+    if depth >= 5 {
+        return;
+    }
+    let Ok(mut child) = walker.GetFirstChildElement(node) else {
+        return;
+    };
+    loop {
+        collect_text_leaves(walker, &child, depth + 1, out);
+        match walker.GetNextSiblingElement(&child) {
+            Ok(next) => child = next,
+            Err(_) => break,
+        }
+    }
+}
+
+unsafe fn read_rich_input_text(
+    uia: &IUIAutomation,
+    el: &IUIAutomationElement,
+) -> Option<String> {
+    let aid = el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
+    let cls = el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+    let is_rich = aid == "richInput" || cls.split_whitespace().any(|c| c == "rich-input");
+    if !is_rich {
+        return None;
+    }
+    if cls.split_whitespace().any(|c| c == "empty") {
+        return Some(String::new());
+    }
+
+    let walker = uia.ControlViewWalker().ok()?;
+    let Ok(mut child) = walker.GetFirstChildElement(el) else {
+        return Some(String::new());
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut inline_buf = String::new();
+    loop {
+        let ct = child.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
+        if ct == UIA_TextControlTypeId {
+            let mut seg = String::new();
+            collect_text_leaves(&walker, &child, 0, &mut seg);
+            // Ignore Chromium's trailing sentinel "\n" text node.
+            if seg != "\n" {
+                inline_buf.push_str(seg.trim_end_matches('\n'));
+            }
+        } else {
+            if !inline_buf.is_empty() {
+                lines.push(std::mem::take(&mut inline_buf));
+            }
+            let mut line = String::new();
+            collect_text_leaves(&walker, &child, 1, &mut line);
+            let cleaned = line.trim_end_matches('\n').to_string();
+            lines.push(cleaned);
+        }
+        match walker.GetNextSiblingElement(&child) {
+            Ok(next) => child = next,
+            Err(_) => break,
+        }
+    }
+    if !inline_buf.is_empty() {
+        lines.push(inline_buf);
+    }
+
+    // Trim a single trailing empty line if Chromium left a sentinel <br> line.
+    while lines.last().map(|s| s.is_empty()).unwrap_or(false) && lines.len() > 1 {
+        lines.pop();
+    }
+    Some(lines.join("\n"))
+}
+
+unsafe fn read_direct_element_text(
+    uia: &IUIAutomation,
+    el: &IUIAutomationElement,
+) -> Option<String> {
+    let has_value = bool_prop(el, UIA_IsValuePatternAvailablePropertyId);
+    let has_text = bool_prop(el, UIA_IsTextPatternAvailablePropertyId);
+
+    if has_value {
+        if let Ok(unk) = el.GetCurrentPattern(UIA_ValuePatternId) {
+            if let Ok(vp) = unk.cast::<IUIAutomationValuePattern>() {
+                if let Ok(val) = vp.CurrentValue() {
+                    let s = normalize_uia_text(&val.to_string(), false);
+                    if !s.is_empty() || !has_text {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+    }
+
+    if has_text {
+        if let Ok(unk) = el.GetCurrentPattern(UIA_TextPatternId) {
+            if let Ok(tp) = unk.cast::<IUIAutomationTextPattern>() {
+                if let Ok(range) = tp.DocumentRange() {
+                    if let Ok(val) = range.GetText(-1) {
+                        return Some(normalize_uia_text(&val.to_string(), true));
+                    }
+                }
+            }
+        }
+    }
+
+    read_rich_input_text(uia, el)
+}
+
+unsafe fn read_element_or_ancestor_text(
+    uia: &IUIAutomation,
+    el: &IUIAutomationElement,
+) -> Option<(IUIAutomationElement, String)> {
+    if let Some(txt) = read_direct_element_text(uia, el) {
+        return Some((el.clone(), txt));
+    }
+    let walker = uia.ControlViewWalker().ok()?;
+    let mut current = el.clone();
+    for _ in 0..4 {
+        let Ok(parent) = walker.GetParentElement(&current) else {
+            break;
+        };
+        let Some(info) = probe_element(&parent) else {
+            break;
+        };
+        if info.is_password || (info.is_readonly && !is_rich_input_info(&info)) {
+            break;
+        }
+        if let Some(txt) = read_direct_element_text(uia, &parent) {
+            return Some((parent, txt));
+        }
+        current = parent;
+    }
+    None
+}
+
 unsafe fn try_uia_once(
     uia: &IUIAutomation,
     pt: POINT,
-) -> (Option<UiaProbeInfo>, bool, bool) {
+) -> (Option<(UiaProbeInfo, IUIAutomationElement)>, bool, bool) {
     let mut saw_chrome = false;
     let mut saw_password = false;
 
@@ -215,7 +408,7 @@ unsafe fn try_uia_once(
                 saw_password = true;
             }
             if classify_probe(&info, pt.x, pt.y, true) {
-                return (Some(info), saw_chrome, saw_password);
+                return (Some((info, focused)), saw_chrome, saw_password);
             }
         }
     }
@@ -229,12 +422,93 @@ unsafe fn try_uia_once(
                 saw_password = true;
             }
             if classify_probe(&info, pt.x, pt.y, false) {
-                return (Some(info), saw_chrome, saw_password);
+                return (Some((info, at_pt)), saw_chrome, saw_password);
+            }
+        }
+        if let Ok(walker) = uia.ControlViewWalker() {
+            let mut cur = at_pt;
+            for _ in 0..3 {
+                let Ok(parent) = walker.GetParentElement(&cur) else {
+                    break;
+                };
+                if let Some(info) = probe_element(&parent) {
+                    if info.framework_id.contains("Chrome") {
+                        saw_chrome = true;
+                    }
+                    if info.is_password {
+                        saw_password = true;
+                    }
+                    if classify_probe(&info, pt.x, pt.y, false) {
+                        return (Some((info, parent)), saw_chrome, saw_password);
+                    }
+                }
+                cur = parent;
             }
         }
     }
 
     (None, saw_chrome, saw_password)
+}
+
+pub(crate) struct ActiveTargetHandle {
+    pub target_hwnd: isize,
+    pub anchor_pt: POINT,
+    pub element: Option<IUIAutomationElement>,
+}
+
+impl ActiveTargetHandle {
+    pub unsafe fn read_text(&mut self, uia: &IUIAutomation) -> TargetPollOutcome {
+        if self.target_hwnd == 0 || !IsWindow(HWND(self.target_hwnd as *mut std::ffi::c_void)).as_bool()
+        {
+            return TargetPollOutcome::TargetClosed;
+        }
+
+        if let Some(el) = &self.element {
+            if let Some(txt) = read_direct_element_text(uia, el) {
+                return TargetPollOutcome::Text(txt);
+            }
+        }
+
+        // Fallback re-acquire if DOM node / control re-rendered (e.g. React/Electron).
+        let fg = GetForegroundWindow();
+        let fg_root = if !fg.0.is_null() {
+            GetAncestor(fg, GA_ROOT)
+        } else {
+            HWND::default()
+        };
+        if fg.0 as isize == self.target_hwnd || fg_root.0 as isize == self.target_hwnd {
+            if let Ok(focused) = uia.GetFocusedElement() {
+                if let Some(info) = probe_element(&focused) {
+                    if classify_probe(&info, self.anchor_pt.x, self.anchor_pt.y, false) {
+                        if let Some((resolved_el, txt)) = read_element_or_ancestor_text(uia, &focused)
+                        {
+                            self.element = Some(resolved_el);
+                            return TargetPollOutcome::Text(txt);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(at_pt) = uia.ElementFromPoint(self.anchor_pt) {
+            if let Some(info) = probe_element(&at_pt) {
+                if classify_probe(&info, self.anchor_pt.x, self.anchor_pt.y, false) {
+                    if let Some((resolved_el, txt)) = read_element_or_ancestor_text(uia, &at_pt) {
+                        self.element = Some(resolved_el);
+                        return TargetPollOutcome::Text(txt);
+                    }
+                }
+            }
+        }
+
+        TargetPollOutcome::Unreadable
+    }
+}
+
+pub(crate) enum TargetPollOutcome {
+    Text(String),
+    Unreadable,
+    TargetClosed,
 }
 
 /// Verifies that the clicked point / active focus is an editable text input, supporting:
@@ -244,6 +518,14 @@ unsafe fn try_uia_once(
 /// - Legacy Win32 / Office controls via system caret (`GetGUIThreadInfo`) + `IDC_IBEAM` cursor.
 /// - Explicit `Ctrl + Shift + Click` `IDC_IBEAM` fallback if Electron blocks UIA completely.
 pub fn inspect_input_at_point(x: i32, y: i32) -> Option<TargetInputContext> {
+    inspect_input_with_handle(x, y, None).map(|(ctx, _)| ctx)
+}
+
+pub(crate) fn inspect_input_with_handle(
+    x: i32,
+    y: i32,
+    existing_uia: Option<&IUIAutomation>,
+) -> Option<(TargetInputContext, ActiveTargetHandle)> {
     unsafe {
         // Wait for mouse click focus to settle in target Electron / Chromium / Win32 window.
         std::thread::sleep(std::time::Duration::from_millis(140));
@@ -270,13 +552,17 @@ pub fn inspect_input_at_point(x: i32, y: i32) -> Option<TargetInputContext> {
         }
 
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let uia_opt: Option<IUIAutomation> =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+        let owned_uia: Option<IUIAutomation> = if existing_uia.is_some() {
+            None
+        } else {
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+        };
+        let uia_opt = existing_uia.or(owned_uia.as_ref());
 
-        let mut matched_info: Option<UiaProbeInfo> = None;
+        let mut matched_info: Option<(UiaProbeInfo, IUIAutomationElement)> = None;
         let mut saw_password = false;
 
-        if let Some(uia) = &uia_opt {
+        if let Some(uia) = uia_opt {
             let (first, saw_chrome, pwd1) = try_uia_once(uia, pt);
             saw_password |= pwd1;
             if first.is_some() {
@@ -298,40 +584,63 @@ pub fn inspect_input_at_point(x: i32, y: i32) -> Option<TargetInputContext> {
         let ibeam = is_ibeam_cursor();
         let caret = has_system_caret(fg_hwnd);
 
-        let (anchor_left, anchor_top, anchor_right, anchor_bottom, control_name) =
-            if let Some(info) = matched_info {
-                let (l, t, r, b) = match info.rect {
-                    Some(rc) if rc.right > rc.left && rc.bottom > rc.top => {
-                        (rc.left, rc.top, rc.right, rc.bottom)
-                    }
-                    _ => (x - 20, y - 16, x + 220, y + 20),
-                };
-                let label = if info.name.trim().is_empty() {
-                    "Ô nhập liệu".to_string()
-                } else {
-                    info.name
-                };
-                (l, t, r, b, label)
-            } else if (caret && ibeam) || ibeam {
-                // Fallback for legacy apps (caret + I-beam) or Electron apps with restricted UIA
-                // when the user explicitly triggers Ctrl+Shift+Click over a text I-beam cursor.
-                (
-                    x - 20,
-                    y - 16,
-                    x + 220,
-                    y + 20,
-                    "Ô nhập liệu".to_string(),
-                )
-            } else {
-                return None;
+        let (
+            anchor_left,
+            anchor_top,
+            anchor_right,
+            anchor_bottom,
+            control_name,
+            active_el,
+            initial_text,
+        ) = if let Some((info, el)) = matched_info {
+            let (l, t, r, b) = match info.rect {
+                Some(rc) if rc.right > rc.left && rc.bottom > rc.top => {
+                    (rc.left, rc.top, rc.right, rc.bottom)
+                }
+                _ => (x - 20, y - 16, x + 220, y + 20),
             };
+            let label = if info.name.trim().is_empty() {
+                if is_rich_input_info(&info) {
+                    "Ô chat Zalo".to_string()
+                } else {
+                    "Ô nhập liệu".to_string()
+                }
+            } else {
+                info.name
+            };
+            let (resolved_el, initial_txt) = if let Some(uia) = uia_opt {
+                match read_element_or_ancestor_text(uia, &el) {
+                    Some((rel, txt)) => (Some(rel), Some(txt)),
+                    None => (Some(el), None),
+                }
+            } else {
+                (Some(el), None)
+            };
+            (l, t, r, b, label, resolved_el, initial_txt)
+        } else if (caret && ibeam) || ibeam {
+            // Fallback for legacy apps (caret + I-beam) or Electron apps with restricted UIA
+            // when the user explicitly triggers Ctrl+Shift+Click over a text I-beam cursor.
+            (
+                x - 20,
+                y - 16,
+                x + 220,
+                y + 20,
+                "Ô nhập liệu".to_string(),
+                None,
+                None,
+            )
+        } else {
+            return None;
+        };
 
         let hmonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let (work_left, work_top, work_right, work_bottom, dpi_x) =
             query_monitor_metrics(hmonitor);
 
-        Some(TargetInputContext {
-            hwnd: target_hwnd.0 as isize,
+        let can_read_text = initial_text.is_some();
+        let hwnd_val = target_hwnd.0 as isize;
+        let ctx = TargetInputContext {
+            hwnd: hwnd_val,
             anchor_left,
             anchor_top,
             anchor_right,
@@ -342,7 +651,15 @@ pub fn inspect_input_at_point(x: i32, y: i32) -> Option<TargetInputContext> {
             work_bottom,
             monitor_dpi: dpi_x,
             control_name,
-        })
+            initial_text,
+            can_read_text,
+        };
+        let handle = ActiveTargetHandle {
+            target_hwnd: hwnd_val,
+            anchor_pt: pt,
+            element: active_el,
+        };
+        Some((ctx, handle))
     }
 }
 
@@ -361,6 +678,8 @@ mod tests {
             is_readonly: false,
             aria_role: String::new(),
             framework_id: "Chrome".to_string(),
+            automation_id: String::new(),
+            class_name: String::new(),
             rect: None,
             name: "Chat".to_string(),
         }
@@ -376,6 +695,12 @@ mod tests {
         zalo_group.control_type = UIA_PaneControlTypeId;
         zalo_group.has_value = true;
         assert!(classify_probe(&zalo_group, 100, 100, true));
+
+        let mut zalo_rich = base_probe();
+        zalo_rich.automation_id = "richInput".to_string();
+        zalo_rich.class_name = "rich-input".to_string();
+        zalo_rich.is_readonly = true;
+        assert!(classify_probe(&zalo_rich, 100, 100, true));
     }
 
     #[test]
@@ -389,5 +714,13 @@ mod tests {
         ro.aria_role = "textbox".to_string();
         ro.is_readonly = true;
         assert!(!classify_probe(&ro, 100, 100, false));
+    }
+
+    #[test]
+    fn normalizes_uia_line_endings_and_eod_cr() {
+        assert_eq!(normalize_uia_text("Xin chào\r", true), "Xin chào");
+        assert_eq!(normalize_uia_text("Dòng 1\rDòng 2\r", true), "Dòng 1\nDòng 2");
+        assert_eq!(normalize_uia_text("A\r\nB\r\n", true), "A\nB");
+        assert_eq!(normalize_uia_text("A\r\nB", false), "A\nB");
     }
 }
