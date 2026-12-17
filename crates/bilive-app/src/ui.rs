@@ -145,6 +145,7 @@ pub struct BiLiveApp {
     voice_settings_status: String,
     last_voice_hotkey_spec: u32,
     voice_blink_started: Instant,
+    voice_hold_until_target_nonempty: bool,
 }
 
 impl BiLiveApp {
@@ -262,6 +263,7 @@ impl BiLiveApp {
             voice_settings_status: String::new(),
             last_voice_hotkey_spec: 0,
             voice_blink_started: Instant::now(),
+            voice_hold_until_target_nonempty: false,
         }
     }
 
@@ -436,19 +438,30 @@ impl BiLiveApp {
                         Ok(()) => {
                             wake_window_no_activate(self.bilive_hwnd, None);
                             ctx.request_repaint_after(Duration::from_millis(150));
-                            if self.target_unreadable {
-                                self.vi_text = append_voice_text(&self.vi_text, trimmed);
-                                let mask = script_mask(&self.vi_text);
-                                self.add_script_fonts(ctx, mask);
-                                self.manual_override = false;
-                                self.dirty_since = None;
-                                self.trigger_translation(ctx);
+
+                            let was_unreadable = !target.can_read_text || self.target_unreadable;
+                            self.voice_hold_until_target_nonempty = was_unreadable;
+                            self.target_full_text =
+                                append_voice_text(&self.target_full_text, trimmed);
+                            let next_vi = if self.target_sync_new_only {
+                                extract_new_after_baseline(
+                                    &self.target_full_text,
+                                    &mut self.target_baseline,
+                                )
                             } else {
-                                self.status_text = format!(
-                                    "Đã dán giọng nói vào {} ✓",
-                                    truncate_label(&target.control_name, 16)
-                                );
-                            }
+                                self.target_full_text.clone()
+                            };
+                            self.vi_text = next_vi;
+                            self.target_sync
+                                .reset_last_text(Some(self.target_full_text.clone()));
+                            self.suppress_poll_until =
+                                Some(Instant::now() + Duration::from_millis(650));
+
+                            let mask = script_mask(&self.vi_text);
+                            self.add_script_fonts(ctx, mask);
+                            self.manual_override = false;
+                            self.dirty_since = None;
+                            self.trigger_translation(ctx);
                             return;
                         }
                         Err(_) => {
@@ -653,6 +666,7 @@ impl BiLiveApp {
         self.manual_override = false;
         self.user_pinned_split = false;
         self.dirty_since = None;
+        self.voice_hold_until_target_nonempty = false;
         self.status_text = "Đã xóa nháp".to_string();
         let engine = self.engine.clone();
         self.runtime.spawn(async move {
@@ -835,6 +849,7 @@ impl BiLiveApp {
                     self.target_full_text.clear();
                     self.target_baseline.clear();
                     self.target_sync_new_only = false;
+                    self.voice_hold_until_target_nonempty = false;
                     self.target_sync.clear_target();
                     self.status_text = "Đã thay thế bản dịch & copy vào clipboard ✓".to_string();
                 }
@@ -1050,6 +1065,7 @@ impl eframe::App for BiLiveApp {
             self.target_sync_new_only = false;
             self.target_unreadable = !can_read;
             self.suppress_poll_until = None;
+            self.voice_hold_until_target_nonempty = false;
             self.show_settings = false;
             self.show_history = false;
 
@@ -1095,6 +1111,12 @@ impl eframe::App for BiLiveApp {
                             continue;
                         }
                         self.suppress_poll_until = None;
+                    }
+                    if self.voice_hold_until_target_nonempty {
+                        if full_text.trim().is_empty() {
+                            continue;
+                        }
+                        self.voice_hold_until_target_nonempty = false;
                     }
                     self.target_unreadable = false;
                     self.target_full_text = full_text.clone();
