@@ -5,8 +5,8 @@ mod secure;
 mod theme;
 mod tray;
 mod ui;
+mod voice_bridge;
 
-use bilive_core::providers::google_web::GoogleWebBridge;
 use bilive_win32::{
     centered_pos_on_cursor_monitor, wake_and_focus_window, wake_for_close_offscreen,
     wake_window_no_activate, RepaintWakeCallback, TriggerWakeCallback,
@@ -16,7 +16,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tray::{start_native_tray, NativeTrayAction};
-use ui::{compute_popup_position_from_metrics, BiLiveApp};
+use ui::{
+    compute_popup_outer_height_hint, compute_popup_position_from_metrics, BiLiveApp,
+};
 
 fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
     if let Ok(handle) = cc.window_handle() {
@@ -38,7 +40,10 @@ fn app_icon() -> egui::IconData {
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt::init();
 
-    let config = secure::load_config();
+    let mut config = secure::load_config();
+    if voice_bridge::import_from_voicetoapp_if_needed(&mut config.voice) {
+        let _ = secure::save_config(&config);
+    }
     // Mở cửa sổ khi khởi động nếu: chưa có key (cần vào Cài đặt) hoặc người dùng tắt
     // "Chạy thẳng xuống system tray".
     let initial_visible = !config.has_valid_credentials() || !config.start_in_tray;
@@ -50,6 +55,7 @@ fn main() -> eframe::Result<()> {
     let (trigger_tx, trigger_rx) = std::sync::mpsc::channel();
     let (target_text_tx, target_text_rx) = std::sync::mpsc::channel();
     let (export_hotkey_tx, export_hotkey_rx) = std::sync::mpsc::channel();
+    let (voice_hotkey_tx, voice_hotkey_rx) = std::sync::mpsc::channel();
 
     // Ứng dụng chỉ làm vài request mạng song song: 2 worker là đủ (mặc định = số nhân CPU).
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -59,16 +65,6 @@ fn main() -> eframe::Result<()> {
         .build()
         .expect("Khởi tạo Tokio runtime thất bại");
     let handle = rt.handle().clone();
-
-    let web_bridge = GoogleWebBridge::new();
-    let bridge_port = config
-        .profiles
-        .google_web
-        .endpoint
-        .trim()
-        .parse::<u16>()
-        .unwrap_or(17890);
-    web_bridge.ensure_started(&handle, bridge_port);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("BiLive — Soạn thảo Song ngữ")
@@ -104,7 +100,10 @@ fn main() -> eframe::Result<()> {
                 let (w, h) = wake_size.lock().map(|g| *g).unwrap_or((480.0, 360.0));
                 let hide_vi = wake_hide_vi.load(Ordering::Relaxed);
                 let h_hint = if hide_vi { 228.0 } else { h };
-                let (phys_x, phys_y, _, _) = compute_popup_position_from_metrics(target, w, h_hint);
+                let outer_h_hint =
+                    compute_popup_outer_height_hint(bilive_hwnd, h_hint, target.monitor_dpi);
+                let (phys_x, phys_y, _, _) =
+                    compute_popup_position_from_metrics(target, w, outer_h_hint);
                 if hide_vi {
                     wake_window_no_activate(bilive_hwnd, Some((phys_x, phys_y)));
                 } else {
@@ -122,6 +121,7 @@ fn main() -> eframe::Result<()> {
                 trigger_tx,
                 target_text_tx,
                 export_hotkey_tx,
+                voice_hotkey_tx,
                 wake_on_trigger,
                 repaint_wake,
             );
@@ -167,11 +167,11 @@ fn main() -> eframe::Result<()> {
                 trigger_rx,
                 target_text_rx,
                 export_hotkey_rx,
+                voice_hotkey_rx,
                 target_sync,
                 tray_rx,
                 tray_handle,
                 handle,
-                web_bridge,
                 bilive_hwnd,
                 initial_visible,
             )))

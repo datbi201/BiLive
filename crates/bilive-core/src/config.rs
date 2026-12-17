@@ -2,6 +2,7 @@ use crate::{OutputMode, TargetLanguage, Tone};
 use anyhow::Result;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,12 +12,13 @@ pub enum ProviderKind {
     OpenAiByok,
     DeepLByok,
     OllamaLocal,
-    GoogleTranslateWeb,
+    #[serde(alias = "GoogleTranslateWeb")]
+    GoogleTranslate,
 }
 
 impl ProviderKind {
     pub const ALL: &'static [ProviderKind] = &[
-        ProviderKind::GoogleTranslateWeb,
+        ProviderKind::GoogleTranslate,
         ProviderKind::GeminiByok,
         ProviderKind::OpenAiByok,
         ProviderKind::DeepLByok,
@@ -29,12 +31,12 @@ impl ProviderKind {
             Self::OpenAiByok => "API Key: OpenAI / Compatible",
             Self::DeepLByok => "API Key: DeepL API",
             Self::OllamaLocal => "Local: Ollama (Offline)",
-            Self::GoogleTranslateWeb => "Web Tab: Google Translate",
+            Self::GoogleTranslate => "Miễn phí: Google Translate",
         }
     }
 
     /// Văn phong (Thân mật/Lịch sự) chỉ có tác dụng với các nhà cung cấp dùng prompt (LLM).
-    /// Google Translate (tab web) và DeepL chỉ nhận văn bản + ngôn ngữ đích nên bỏ qua văn phong.
+    /// Google Translate và DeepL chỉ nhận văn bản + ngôn ngữ đích nên bỏ qua văn phong.
     pub fn supports_tone(&self) -> bool {
         matches!(self, Self::GeminiByok | Self::OpenAiByok | Self::OllamaLocal)
     }
@@ -45,7 +47,7 @@ impl ProviderKind {
     }
 
     pub fn requires_api_key(&self) -> bool {
-        !matches!(self, Self::OllamaLocal | Self::GoogleTranslateWeb)
+        !matches!(self, Self::OllamaLocal | Self::GoogleTranslate)
     }
 }
 
@@ -82,10 +84,10 @@ impl ProviderProfile {
                 model: "qwen2.5:3b".to_string(),
                 endpoint: "http://127.0.0.1:11434".to_string(),
             },
-            ProviderKind::GoogleTranslateWeb => Self {
+            ProviderKind::GoogleTranslate => Self {
                 api_key: String::new(),
-                model: "translate.google.com".to_string(),
-                endpoint: "17890".to_string(),
+                model: String::new(),
+                endpoint: String::new(),
             },
         }
     }
@@ -98,7 +100,8 @@ pub struct ProviderProfiles {
     pub openai: ProviderProfile,
     pub deepl: ProviderProfile,
     pub ollama: ProviderProfile,
-    pub google_web: ProviderProfile,
+    #[serde(alias = "google_web")]
+    pub google_translate: ProviderProfile,
 }
 
 impl Default for ProviderProfiles {
@@ -108,7 +111,7 @@ impl Default for ProviderProfiles {
             openai: ProviderProfile::default_for(ProviderKind::OpenAiByok),
             deepl: ProviderProfile::default_for(ProviderKind::DeepLByok),
             ollama: ProviderProfile::default_for(ProviderKind::OllamaLocal),
-            google_web: ProviderProfile::default_for(ProviderKind::GoogleTranslateWeb),
+            google_translate: ProviderProfile::default_for(ProviderKind::GoogleTranslate),
         }
     }
 }
@@ -120,7 +123,7 @@ impl ProviderProfiles {
             ProviderKind::OpenAiByok => &self.openai,
             ProviderKind::DeepLByok => &self.deepl,
             ProviderKind::OllamaLocal => &self.ollama,
-            ProviderKind::GoogleTranslateWeb => &self.google_web,
+            ProviderKind::GoogleTranslate => &self.google_translate,
         }
     }
 
@@ -130,7 +133,7 @@ impl ProviderProfiles {
             ProviderKind::OpenAiByok => &mut self.openai,
             ProviderKind::DeepLByok => &mut self.deepl,
             ProviderKind::OllamaLocal => &mut self.ollama,
-            ProviderKind::GoogleTranslateWeb => &mut self.google_web,
+            ProviderKind::GoogleTranslate => &mut self.google_translate,
         }
     }
 }
@@ -245,6 +248,207 @@ pub const DEFAULT_EDITOR_SPLIT_RATIO: f32 = 0.5;
 pub const MIN_EDITOR_SPLIT_RATIO: f32 = 0.18;
 pub const MAX_EDITOR_SPLIT_RATIO: f32 = 0.82;
 
+/// Ứng dụng B bên ngoài cung cấp nhập liệu bằng giọng nói (kế thừa từ VoiceToApp).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VoiceAppKind {
+    Agy,
+    Claude,
+    Gemini,
+    #[serde(alias = "GPT")]
+    Gpt,
+}
+
+impl VoiceAppKind {
+    pub const ALL: &'static [VoiceAppKind] = &[
+        VoiceAppKind::Agy,
+        VoiceAppKind::Claude,
+        VoiceAppKind::Gemini,
+        VoiceAppKind::Gpt,
+    ];
+
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::Agy => "Agy",
+            Self::Claude => "Claude",
+            Self::Gemini => "Gemini",
+            Self::Gpt => "GPT",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Agy => "Agy (Antigravity)",
+            Self::Claude => "Claude",
+            Self::Gemini => "Gemini",
+            Self::Gpt => "GPT (ChatGPT)",
+        }
+    }
+
+    pub fn default_mic_key(&self) -> &'static str {
+        match self {
+            Self::Agy => "Ctrl+M",
+            _ => "",
+        }
+    }
+
+    pub fn default_input_key(&self) -> &'static str {
+        match self {
+            Self::Agy => "Ctrl+L",
+            _ => "",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        let low = raw.trim().to_ascii_lowercase();
+        match low.as_str() {
+            "agy" | "antigravity" => Some(Self::Agy),
+            "claude" => Some(Self::Claude),
+            "gemini" => Some(Self::Gemini),
+            "gpt" | "chatgpt" => Some(Self::Gpt),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceControlMode {
+    Hotkey,
+    Coord,
+}
+
+impl VoiceControlMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Hotkey => "Dùng phím tắt của app",
+            Self::Coord => "Bấm theo tọa độ",
+        }
+    }
+}
+
+/// Tọa độ nút & kích thước cửa sổ B theo từng profile màn hình.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceCoordProfile {
+    pub win_x: i32,
+    pub win_y: i32,
+    pub win_w: i32,
+    pub win_h: i32,
+    pub win_maximized: bool,
+    pub has_win_rect: bool,
+    pub mic: Option<(i32, i32)>,
+    pub input: Option<(i32, i32)>,
+    pub stop: Option<(i32, i32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceAppProfile {
+    pub control_mode: VoiceControlMode,
+    pub mic_key: String,
+    pub input_key: String,
+    pub coord_profiles: HashMap<String, VoiceCoordProfile>,
+}
+
+impl Default for VoiceAppProfile {
+    fn default() -> Self {
+        Self::default_for(VoiceAppKind::Agy)
+    }
+}
+
+impl VoiceAppProfile {
+    pub fn default_for(kind: VoiceAppKind) -> Self {
+        Self {
+            control_mode: if kind == VoiceAppKind::Agy {
+                VoiceControlMode::Hotkey
+            } else {
+                VoiceControlMode::Coord
+            },
+            mic_key: kind.default_mic_key().to_string(),
+            input_key: kind.default_input_key().to_string(),
+            coord_profiles: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceAppProfiles {
+    pub agy: VoiceAppProfile,
+    pub claude: VoiceAppProfile,
+    pub gemini: VoiceAppProfile,
+    pub gpt: VoiceAppProfile,
+}
+
+impl Default for VoiceAppProfiles {
+    fn default() -> Self {
+        Self {
+            agy: VoiceAppProfile::default_for(VoiceAppKind::Agy),
+            claude: VoiceAppProfile::default_for(VoiceAppKind::Claude),
+            gemini: VoiceAppProfile::default_for(VoiceAppKind::Gemini),
+            gpt: VoiceAppProfile::default_for(VoiceAppKind::Gpt),
+        }
+    }
+}
+
+impl VoiceAppProfiles {
+    pub fn get(&self, kind: VoiceAppKind) -> &VoiceAppProfile {
+        match kind {
+            VoiceAppKind::Agy => &self.agy,
+            VoiceAppKind::Claude => &self.claude,
+            VoiceAppKind::Gemini => &self.gemini,
+            VoiceAppKind::Gpt => &self.gpt,
+        }
+    }
+
+    pub fn get_mut(&mut self, kind: VoiceAppKind) -> &mut VoiceAppProfile {
+        match kind {
+            VoiceAppKind::Agy => &mut self.agy,
+            VoiceAppKind::Claude => &mut self.claude,
+            VoiceAppKind::Gemini => &mut self.gemini,
+            VoiceAppKind::Gpt => &mut self.gpt,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceConfig {
+    pub active_app: VoiceAppKind,
+    pub keep_clipboard: bool,
+    pub auto_layout: bool,
+    pub beep: bool,
+    /// Phím tắt toàn cục bật/tắt ghi âm (tắt mặc định để không đụng VoiceToApp nếu chạy song song).
+    pub hotkey_enabled: bool,
+    pub hotkey: String,
+    pub imported_from_voicetoapp: bool,
+    pub apps: VoiceAppProfiles,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            active_app: VoiceAppKind::Agy,
+            keep_clipboard: true,
+            auto_layout: true,
+            beep: false,
+            hotkey_enabled: false,
+            hotkey: "F8".to_string(),
+            imported_from_voicetoapp: false,
+            apps: VoiceAppProfiles::default(),
+        }
+    }
+}
+
+impl VoiceConfig {
+    pub fn active_profile(&self) -> &VoiceAppProfile {
+        self.apps.get(self.active_app)
+    }
+
+    pub fn active_profile_mut(&mut self) -> &mut VoiceAppProfile {
+        self.apps.get_mut(self.active_app)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -268,6 +472,8 @@ pub struct AppConfig {
     pub editor_split_ratio: f32,
     /// Ẩn ô nhập tiếng Việt để đọc và đồng bộ trực tiếp từ ô nhập liệu của ứng dụng đích.
     pub hide_vi_input: bool,
+    /// Cấu hình nhập giọng nói qua Phần mềm B (tích hợp từ VoiceToApp).
+    pub voice: VoiceConfig,
     /// Optional legacy field from v0.1.0; migrated automatically when loaded.
     #[serde(skip_serializing)]
     pub provider: Option<LegacyProviderConfig>,
@@ -277,7 +483,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            debounce_ms: 350,
+            debounce_ms: 500,
             target_lang: TargetLanguage::English,
             tone: Tone::Casual,
             output_mode: OutputMode::ChatNewline,
@@ -291,6 +497,7 @@ impl Default for AppConfig {
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             editor_split_ratio: DEFAULT_EDITOR_SPLIT_RATIO,
             hide_vi_input: false,
+            voice: VoiceConfig::default(),
             provider: None,
         }
     }
@@ -324,6 +531,12 @@ impl AppConfig {
             if !legacy.endpoint.trim().is_empty() {
                 target.endpoint = legacy.endpoint;
             }
+        }
+        if self.profiles.google_translate.endpoint.trim() == "17890" {
+            self.profiles.google_translate.endpoint.clear();
+        }
+        if self.profiles.google_translate.model.trim() == "translate.google.com" {
+            self.profiles.google_translate.model.clear();
         }
         if self.deepl_english_variant != "EN-GB" {
             self.deepl_english_variant = "EN-US".to_string();
@@ -436,8 +649,24 @@ mod tests {
         assert!(ProviderKind::GeminiByok.supports_tone());
         assert!(ProviderKind::OpenAiByok.supports_tone());
         assert!(ProviderKind::OllamaLocal.supports_tone());
-        assert!(!ProviderKind::GoogleTranslateWeb.supports_tone());
+        assert!(!ProviderKind::GoogleTranslate.supports_tone());
         assert!(!ProviderKind::DeepLByok.supports_tone());
+    }
+
+    #[test]
+    fn migrates_legacy_google_web_config_to_direct() {
+        let old = r#"
+active_provider = "GoogleTranslateWeb"
+
+[profiles.google_web]
+api_key = ""
+model = "translate.google.com"
+endpoint = "17890"
+"#;
+        let cfg = AppConfig::from_toml_str(old).unwrap();
+        assert_eq!(cfg.active_provider, ProviderKind::GoogleTranslate);
+        assert!(cfg.profiles.google_translate.endpoint.is_empty());
+        assert!(cfg.profiles.google_translate.model.is_empty());
     }
 
     #[test]
@@ -523,9 +752,9 @@ endpoint = "https://api.openai.com/v1/chat/completions"
         let loaded = AppConfig::load_from(&path);
         assert_eq!(loaded.profiles.gemini.api_key, "AIzaRoundTrip");
         // Ghi đè lần 2 vẫn được (rename đè file cũ).
-        cfg.debounce_ms = 500;
+        cfg.debounce_ms = 650;
         cfg.save_to(&path).unwrap();
-        assert_eq!(AppConfig::load_from(&path).debounce_ms, 500);
+        assert_eq!(AppConfig::load_from(&path).debounce_ms, 650);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -535,7 +764,7 @@ endpoint = "https://api.openai.com/v1/chat/completions"
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "debounce_ms = [not valid toml").unwrap();
         let cfg = AppConfig::load_from(&path);
-        assert_eq!(cfg.debounce_ms, 350);
+        assert_eq!(cfg.debounce_ms, 500);
         let bak = path.with_extension("toml.bak");
         assert_eq!(fs::read_to_string(bak).unwrap(), "debounce_ms = [not valid toml");
         let _ = fs::remove_dir_all(path.parent().unwrap());
@@ -559,6 +788,20 @@ endpoint = "https://api.openai.com/v1/chat/completions"
         assert!(ProviderKind::OpenAiByok.supports_rewrite());
         assert!(ProviderKind::OllamaLocal.supports_rewrite());
         assert!(!ProviderKind::DeepLByok.supports_rewrite());
-        assert!(!ProviderKind::GoogleTranslateWeb.supports_rewrite());
+        assert!(!ProviderKind::GoogleTranslate.supports_rewrite());
+    }
+
+    #[test]
+    fn voice_config_defaults_and_old_config_compat() {
+        let cfg = AppConfig::from_toml_str("enabled = true\n").unwrap();
+        assert_eq!(cfg.voice.active_app, VoiceAppKind::Agy);
+        assert!(cfg.voice.keep_clipboard);
+        assert!(cfg.voice.auto_layout);
+        assert!(!cfg.voice.hotkey_enabled);
+        assert_eq!(cfg.voice.hotkey, "F8");
+        assert_eq!(cfg.voice.apps.agy.control_mode, VoiceControlMode::Hotkey);
+        assert_eq!(cfg.voice.apps.agy.mic_key, "Ctrl+M");
+        assert_eq!(cfg.voice.apps.agy.input_key, "Ctrl+L");
+        assert_eq!(cfg.voice.apps.gemini.control_mode, VoiceControlMode::Coord);
     }
 }

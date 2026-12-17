@@ -7,8 +7,22 @@
 
 use anyhow::Result;
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use std::fmt;
 use std::sync::OnceLock;
 use std::time::Duration;
+
+/// Lỗi báo hiệu máy chủ dịch đang tạm giới hạn tần suất hoặc quá tải (ví dụ HTTP 429),
+/// để engine dừng ngay thay vì gửi thêm yêu cầu dự phòng.
+#[derive(Debug)]
+pub struct RateLimitedError(pub String);
+
+impl fmt::Display for RateLimitedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RateLimitedError {}
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout mặc định cho một request dịch (Ollama chạy CPU có thể ghi đè bằng `.timeout()`).

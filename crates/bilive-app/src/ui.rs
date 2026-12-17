@@ -1,32 +1,40 @@
 use crate::icons::{make_image, AppIcons};
 use crate::secure::save_config;
 use crate::theme::{
-    apply_modern_theme, draw_rewrite_wand_icon, editor_card_frame, primary_button,
-    section_card_frame, status_color, ACCENT, BG_SUBTLE, BORDER_INPUT, REWRITE_ACCENT,
-    REWRITE_SOFT, TEXT_MUTED, TEXT_SECONDARY,
+    apply_modern_theme, draw_mic_icon, draw_rewrite_wand_icon, editor_card_frame, primary_button,
+    section_card_frame, status_color, ACCENT, ACCENT_SOFT, BG_SUBTLE, BORDER_INPUT, MIC_REC_DIM,
+    MIC_REC_FILL, MIC_REC_STROKE, REWRITE_ACCENT, REWRITE_SOFT, TEXT_MUTED, TEXT_SECONDARY,
 };
 use crate::tray::{NativeTrayAction, TrayHandle};
+use crate::voice_bridge::{
+    apply_imported_ini, calib_target_label, current_coord_profile, to_win_app, to_win_layout,
+    to_win_mode, VoiceBgEvent, VoiceUiState,
+};
 use bilive_core::config::{
-    detect_provider_from_key, AppConfig, ProviderKind, DEFAULT_EDITOR_SPLIT_RATIO,
-    MAX_EDITOR_FONT_SIZE, MAX_EDITOR_SPLIT_RATIO, MIN_EDITOR_FONT_SIZE, MIN_EDITOR_SPLIT_RATIO,
+    detect_provider_from_key, AppConfig, ProviderKind, VoiceAppKind, VoiceControlMode,
+    DEFAULT_EDITOR_SPLIT_RATIO, MAX_EDITOR_FONT_SIZE, MAX_EDITOR_SPLIT_RATIO,
+    MIN_EDITOR_FONT_SIZE, MIN_EDITOR_SPLIT_RATIO,
 };
 use bilive_core::engine::{TranslateRequest, TranslatorEngine};
 use bilive_core::formatter::{
-    compose_with_baseline, extract_new_after_baseline, format_bilingual,
+    append_voice_text, compose_with_baseline, extract_new_after_baseline, format_bilingual,
+    voice_paste_suffix,
 };
 use bilive_core::history::TranslationHistory;
 use bilive_core::providers::build_provider;
-use bilive_core::providers::google_web::GoogleWebBridge;
 use bilive_core::{OutputMode, TargetLanguage, Tone};
 use bilive_win32::{
-    centered_pos_on_cursor_monitor, copy_to_clipboard, hide_window_win32, is_autostart_enabled,
-    local_time_label, paste_into_target, replace_target_text, secret_store_available,
-    set_autostart, shutdown_mouse_hook, wake_and_focus_window, wake_window_no_activate,
-    TargetInputContext, TargetSyncController, TargetTextEvent,
+    arrange_b_window, centered_pos_on_cursor_monitor, copy_to_clipboard, display_friendly_name,
+    display_signature, hide_window_win32, import_voicetoapp_inis, is_autostart_enabled,
+    list_b_windows, local_time_label, parse_hotkey_packed, paste_into_target,
+    paste_into_target_preserving_clipboard, replace_target_text, run_calib_capture,
+    secret_store_available, set_autostart, shutdown_mouse_hook, start_voice_on_b,
+    stop_and_fetch_from_b, wake_and_focus_window, wake_window_no_activate, window_rect_metrics,
+    TargetInputContext, TargetSyncController, TargetTextEvent, WinVoiceCalibTarget,
+    WinVoiceStartRequest, WinVoiceStopRequest, WinVoiceWindow,
 };
 use eframe::egui;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -34,6 +42,7 @@ use std::time::{Duration, Instant};
 
 const MIN_EDITOR_BOX_H: f32 = 68.0;
 const MAX_EDITOR_AUTO_BOX_H: f32 = 380.0;
+const MAX_AUTO_LINES: usize = 10;
 const WINDOW_CHROME_H: f32 = 140.0;
 const COMPACT_CHROME_H: f32 = 158.0;
 const MIN_COMPACT_WIN_H: f32 = 228.0;
@@ -63,6 +72,9 @@ pub struct BiLiveApp {
     trigger_rx: Receiver<TargetInputContext>,
     target_text_rx: Receiver<TargetTextEvent>,
     export_hotkey_rx: Receiver<()>,
+    voice_hotkey_rx: Receiver<()>,
+    voice_tx: Sender<VoiceBgEvent>,
+    voice_rx: Receiver<VoiceBgEvent>,
     target_sync: TargetSyncController,
     tray_rx: Receiver<NativeTrayAction>,
     tray_handle: Arc<TrayHandle>,
@@ -74,10 +86,7 @@ pub struct BiLiveApp {
     test_tx: Sender<Result<String, String>>,
     models_rx: Receiver<ModelsResultMsg>,
     models_tx: Sender<ModelsResultMsg>,
-    bridge_status_rx: Receiver<(bool, bool)>,
-    bridge_status_tx: Sender<(bool, bool)>,
     runtime: tokio::runtime::Handle,
-    web_bridge: Arc<GoogleWebBridge>,
     engine: Arc<tokio::sync::Mutex<TranslatorEngine>>,
     bilive_hwnd: isize,
 
@@ -108,8 +117,6 @@ pub struct BiLiveApp {
     status_text: String,
     test_status: String,
     models_status: String,
-    bridge_connected: (bool, bool),
-    last_bridge_check: Instant,
     discovered_models: HashMap<ProviderKind, Vec<String>>,
     dirty_since: Option<Instant>,
     request_seq: u64,
@@ -127,6 +134,17 @@ pub struct BiLiveApp {
     base_popup_height: f32,
     last_auto_height: Option<f32>,
     user_pinned_split: bool,
+    anchor_above_target: bool,
+    expected_outer_pos_phys: Option<(i32, i32)>,
+    last_programmatic_move: Instant,
+    voice_state: VoiceUiState,
+    voice_pinned_hwnd: isize,
+    voice_window_choices: Vec<WinVoiceWindow>,
+    voice_show_window_picker: bool,
+    voice_calib_active: Option<WinVoiceCalibTarget>,
+    voice_settings_status: String,
+    last_voice_hotkey_spec: u32,
+    voice_blink_started: Instant,
 }
 
 impl BiLiveApp {
@@ -142,11 +160,11 @@ impl BiLiveApp {
         trigger_rx: Receiver<TargetInputContext>,
         target_text_rx: Receiver<TargetTextEvent>,
         export_hotkey_rx: Receiver<()>,
+        voice_hotkey_rx: Receiver<()>,
         target_sync: TargetSyncController,
         tray_rx: Receiver<NativeTrayAction>,
         tray_handle: Arc<TrayHandle>,
         runtime: tokio::runtime::Handle,
-        web_bridge: Arc<GoogleWebBridge>,
         bilive_hwnd: isize,
         initial_visible: bool,
     ) -> Self {
@@ -161,7 +179,7 @@ impl BiLiveApp {
         let (rewrite_tx, rewrite_rx) = std::sync::mpsc::channel();
         let (test_tx, test_rx) = std::sync::mpsc::channel();
         let (models_tx, models_rx) = std::sync::mpsc::channel();
-        let (bridge_status_tx, bridge_status_rx) = std::sync::mpsc::channel();
+        let (voice_tx, voice_rx) = std::sync::mpsc::channel();
         let show_settings = !config.has_valid_credentials();
         let base_popup_height = config.popup_height.max(260.0);
 
@@ -175,6 +193,9 @@ impl BiLiveApp {
             trigger_rx,
             target_text_rx,
             export_hotkey_rx,
+            voice_hotkey_rx,
+            voice_tx,
+            voice_rx,
             target_sync,
             tray_rx,
             tray_handle,
@@ -186,10 +207,7 @@ impl BiLiveApp {
             test_tx,
             models_rx,
             models_tx,
-            bridge_status_rx,
-            bridge_status_tx,
             runtime,
-            web_bridge,
             engine: Arc::new(tokio::sync::Mutex::new(TranslatorEngine::new())),
             bilive_hwnd,
             icons,
@@ -218,8 +236,6 @@ impl BiLiveApp {
             status_text: "Sẵn sàng (Ctrl+Shift+Click vào ô nhập liệu)".to_string(),
             test_status: String::new(),
             models_status: String::new(),
-            bridge_connected: (false, false),
-            last_bridge_check: Instant::now() - Duration::from_secs(10),
             discovered_models: HashMap::new(),
             dirty_since: None,
             request_seq: 0,
@@ -235,6 +251,17 @@ impl BiLiveApp {
             base_popup_height,
             last_auto_height: None,
             user_pinned_split: false,
+            anchor_above_target: false,
+            expected_outer_pos_phys: None,
+            last_programmatic_move: Instant::now() - Duration::from_secs(5),
+            voice_state: VoiceUiState::Idle,
+            voice_pinned_hwnd: 0,
+            voice_window_choices: Vec::new(),
+            voice_show_window_picker: false,
+            voice_calib_active: None,
+            voice_settings_status: String::new(),
+            last_voice_hotkey_spec: 0,
+            voice_blink_started: Instant::now(),
         }
     }
 
@@ -257,6 +284,190 @@ impl BiLiveApp {
             self.target_sync
                 .set_intercept_ctrl_enter_hwnd(intercept_hwnd);
         }
+        let want_voice_spec = if self.config.enabled
+            && self.config.voice.hotkey_enabled
+            && !self.show_settings
+            && self.voice_calib_active.is_none()
+        {
+            parse_hotkey_packed(&self.config.voice.hotkey)
+        } else {
+            0
+        };
+        if want_voice_spec != self.last_voice_hotkey_spec {
+            self.last_voice_hotkey_spec = want_voice_spec;
+            self.target_sync.set_voice_hotkey(want_voice_spec);
+        }
+    }
+
+    fn toggle_voice_recording(&mut self, ctx: &egui::Context) {
+        match self.voice_state {
+            VoiceUiState::Idle => self.start_voice_recording(ctx),
+            VoiceUiState::Recording => self.stop_voice_and_fetch(ctx, true),
+            VoiceUiState::Starting | VoiceUiState::Fetching => {}
+        }
+    }
+
+    fn start_voice_recording(&mut self, ctx: &egui::Context) {
+        if self.voice_state != VoiceUiState::Idle {
+            return;
+        }
+        let app = self.config.voice.active_app;
+        let prof = self.config.voice.active_profile().clone();
+        let layout = current_coord_profile(&prof).map(|p| to_win_layout(&p));
+        let req = WinVoiceStartRequest {
+            app: to_win_app(app),
+            mode: to_win_mode(prof.control_mode),
+            mic_key: prof.mic_key,
+            layout,
+            auto_layout: self.config.voice.auto_layout,
+            beep: self.config.voice.beep,
+            pinned_hwnd: self.voice_pinned_hwnd,
+            return_hwnd: self.bilive_hwnd,
+        };
+        self.voice_state = VoiceUiState::Starting;
+        self.status_text = format!("Đang bật mic ({})...", app.label());
+        let tx = self.voice_tx.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let ev = match start_voice_on_b(&req) {
+                Ok(_) => VoiceBgEvent::Started,
+                Err(e) => VoiceBgEvent::StartFailed(e),
+            };
+            let _ = tx.send(ev);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn stop_voice_and_fetch(&mut self, ctx: &egui::Context, stop_first: bool) {
+        if self.voice_state != VoiceUiState::Recording {
+            return;
+        }
+        let app = self.config.voice.active_app;
+        let prof = self.config.voice.active_profile().clone();
+        let layout = current_coord_profile(&prof).map(|p| to_win_layout(&p));
+        let return_hwnd = if self.config.hide_vi_input {
+            self.target_ctx
+                .as_ref()
+                .map(|t| t.hwnd)
+                .filter(|&h| h != 0)
+                .unwrap_or(self.bilive_hwnd)
+        } else {
+            self.bilive_hwnd
+        };
+        let req = WinVoiceStopRequest {
+            app: to_win_app(app),
+            mode: to_win_mode(prof.control_mode),
+            mic_key: prof.mic_key,
+            input_key: prof.input_key,
+            layout,
+            auto_layout: self.config.voice.auto_layout,
+            keep_clipboard: self.config.voice.keep_clipboard,
+            beep: self.config.voice.beep,
+            pinned_hwnd: self.voice_pinned_hwnd,
+            return_hwnd,
+            stop_first,
+        };
+        self.voice_state = VoiceUiState::Fetching;
+        self.status_text = format!("Đang lấy chữ từ {}...", app.label());
+        let tx = self.voice_tx.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let ev = match stop_and_fetch_from_b(&req) {
+                Ok(text) => VoiceBgEvent::TextReady(text),
+                Err(err) => VoiceBgEvent::FetchFailed {
+                    message: err.message,
+                    still_recording: err.still_recording,
+                },
+            };
+            let _ = tx.send(ev);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn start_voice_calib(&mut self, ctx: &egui::Context, target: WinVoiceCalibTarget) {
+        if self.voice_calib_active.is_some() {
+            return;
+        }
+        let app = self.config.voice.active_app;
+        let prof = self.config.voice.active_profile().clone();
+        let existing_layout = current_coord_profile(&prof).map(|p| to_win_layout(&p));
+        let pinned = self.voice_pinned_hwnd;
+        let return_hwnd = self.bilive_hwnd;
+        self.voice_calib_active = Some(target);
+        self.voice_settings_status = format!(
+            "Đang cài {}: rê chuột lên nút đó ở cửa sổ {} rồi bấm Enter (Esc để hủy)...",
+            calib_target_label(target),
+            app.label()
+        );
+        let tx = self.voice_tx.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let ev = match run_calib_capture(
+                to_win_app(app),
+                pinned,
+                target,
+                existing_layout.as_ref(),
+                return_hwnd,
+            ) {
+                Ok(res) => VoiceBgEvent::CalibDone(res),
+                Err(e) => VoiceBgEvent::CalibFailed(e),
+            };
+            let _ = tx.send(ev);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn deliver_voice_text(&mut self, ctx: &egui::Context, incoming: &str) {
+        let trimmed = incoming.trim_matches(|c| c == '\r' || c == '\n');
+        if trimmed.trim().is_empty() {
+            return;
+        }
+
+        if self.config.hide_vi_input {
+            if let Some(target) = self.target_ctx.clone() {
+                if target.hwnd != 0 {
+                    let paste_text = voice_paste_suffix(&self.target_full_text, trimmed);
+                    match paste_into_target_preserving_clipboard(
+                        target.hwnd,
+                        &paste_text,
+                        self.config.voice.keep_clipboard,
+                    ) {
+                        Ok(()) => {
+                            if self.target_unreadable {
+                                self.vi_text = append_voice_text(&self.vi_text, trimmed);
+                                let mask = script_mask(&self.vi_text);
+                                self.add_script_fonts(ctx, mask);
+                                self.manual_override = false;
+                                self.dirty_since = None;
+                                self.trigger_translation(ctx);
+                            } else {
+                                self.status_text = format!(
+                                    "Đã dán giọng nói vào {} ✓",
+                                    truncate_label(&target.control_name, 16)
+                                );
+                            }
+                            return;
+                        }
+                        Err(_) => {
+                            // Nếu không dán được vào app đích, rơi về ô tiếng Việt của BiLive để không mất chữ.
+                            self.config.hide_vi_input = false;
+                            self.sync_target_hooks();
+                        }
+                    }
+                }
+            } else {
+                self.config.hide_vi_input = false;
+                self.sync_target_hooks();
+            }
+        }
+
+        self.vi_text = append_voice_text(&self.vi_text, trimmed);
+        let mask = script_mask(&self.vi_text);
+        self.add_script_fonts(ctx, mask);
+        self.manual_override = false;
+        self.dirty_since = None;
+        self.focus_vi_next_frame = true;
+        self.trigger_translation(ctx);
     }
 
     fn recompute_vi_from_target(&mut self, ctx: &egui::Context) {
@@ -446,18 +657,6 @@ impl BiLiveApp {
         });
     }
 
-    fn refresh_bridge_status(&mut self, ctx: &egui::Context) {
-        self.last_bridge_check = Instant::now();
-        let bridge = self.web_bridge.clone();
-        let tx = self.bridge_status_tx.clone();
-        let repaint_ctx = ctx.clone();
-        self.runtime.spawn(async move {
-            let status = bridge.status_summary().await;
-            let _ = tx.send(status);
-            repaint_ctx.request_repaint();
-        });
-    }
-
     fn trigger_translation(&mut self, ctx: &egui::Context) {
         let input = self.vi_text.clone();
         self.cancel_translation();
@@ -468,7 +667,7 @@ impl BiLiveApp {
         }
         self.request_seq += 1;
         let seq = self.request_seq;
-        let provider = build_provider(&self.config, &self.web_bridge);
+        let provider = build_provider(&self.config);
         let provider_sig = self.config.active_signature();
         let engine = self.engine.clone();
         let tx = self.result_tx.clone();
@@ -511,7 +710,7 @@ impl BiLiveApp {
         let seq = self.rewrite_seq;
         self.rewrite_in_flight = true;
 
-        let provider = build_provider(&self.config, &self.web_bridge);
+        let provider = build_provider(&self.config);
         let tx = self.rewrite_tx.clone();
         let tone = self.config.tone;
         let repaint_ctx = ctx.clone();
@@ -530,7 +729,7 @@ impl BiLiveApp {
     }
 
     fn trigger_connection_test(&mut self, ctx: &egui::Context) {
-        let provider = build_provider(&self.config, &self.web_bridge);
+        let provider = build_provider(&self.config);
         let tx = self.test_tx.clone();
         let lang = self.config.target_lang;
         let tone = self.config.tone;
@@ -557,7 +756,7 @@ impl BiLiveApp {
 
     fn trigger_fetch_models(&mut self, ctx: &egui::Context) {
         let kind = self.config.active_provider;
-        let provider = build_provider(&self.config, &self.web_bridge);
+        let provider = build_provider(&self.config);
         let tx = self.models_tx.clone();
         let repaint_ctx = ctx.clone();
 
@@ -659,7 +858,14 @@ impl BiLiveApp {
         if let Some(t) = &self.target_ctx {
             let scale = (t.monitor_dpi.max(96) as f32) / 96.0;
             let work_h = (t.work_bottom - t.work_top) as f32 / scale;
-            return (work_h * 0.78).clamp(380.0, 740.0);
+            let base_max = (work_h * 0.78).clamp(380.0, 740.0);
+            if self.anchor_above_target {
+                let frame_log = window_frame_logical_h(self.bilive_hwnd, scale);
+                let avail_above =
+                    ((t.anchor_top - t.work_top) as f32 / scale) - 14.0 - 8.0 - frame_log;
+                return base_max.min(avail_above.max(MIN_COMPACT_WIN_H));
+            }
+            return base_max;
         }
         660.0
     }
@@ -669,11 +875,58 @@ impl BiLiveApp {
         if current_h < 150.0 {
             return;
         }
-        if (target_h - current_h).abs() > 2.5 {
+        let height_changed = (target_h - current_h).abs() > 2.5;
+        if height_changed {
             self.last_auto_height = Some(target_h);
             if let Ok(mut g) = self.popup_size.lock() {
                 *g = (self.config.popup_width, target_h);
             }
+        }
+
+        if self.anchor_above_target && !self.show_settings && !self.show_history {
+            if let Some(t) = &self.target_ctx {
+                if let Some((wl, wt, _wr, _wb, frame_extra_h)) =
+                    window_rect_metrics(self.bilive_hwnd)
+                {
+                    if self.last_programmatic_move.elapsed() > Duration::from_millis(250) {
+                        if let Some((exp_x, exp_y)) = self.expected_outer_pos_phys {
+                            if (wl - exp_x).abs() > 16 || (wt - exp_y).abs() > 16 {
+                                self.anchor_above_target = false;
+                            }
+                        }
+                    }
+                    if self.anchor_above_target {
+                        let scale = ctx.pixels_per_point().max(1.0);
+                        let frame_h = if frame_extra_h > 0 {
+                            frame_extra_h
+                        } else {
+                            (32.0 * scale).round() as i32
+                        };
+                        let gap_phys = (14.0 * scale).round() as i32;
+                        let margin_phys = (8.0 * scale).round() as i32;
+                        let new_outer_h_phys = (target_h * scale).round() as i32 + frame_h;
+                        let new_top_phys = (t.anchor_top - gap_phys - new_outer_h_phys)
+                            .max(t.work_top + margin_phys);
+                        let already_pending = self
+                            .expected_outer_pos_phys
+                            .map(|(_, ey)| (ey - new_top_phys).abs() <= 2)
+                            .unwrap_or(false)
+                            && self.last_programmatic_move.elapsed() <= Duration::from_millis(250);
+                        if !already_pending && (height_changed || (new_top_phys - wt).abs() > 3) {
+                            let new_log_x = wl as f32 / scale;
+                            let new_log_y = new_top_phys as f32 / scale;
+                            self.expected_outer_pos_phys = Some((wl, new_top_phys));
+                            self.last_programmatic_move = Instant::now();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                                egui::pos2(new_log_x, new_log_y),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if height_changed {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                 self.config.popup_width,
                 target_h,
@@ -735,7 +988,6 @@ impl eframe::App for BiLiveApp {
                     self.show_settings = true;
                     self.show_history = false;
                     self.show_window(ctx, pos, None, true);
-                    self.refresh_bridge_status(ctx);
                 }
                 NativeTrayAction::ResetSize => {
                     self.config.popup_width = 480.0;
@@ -775,8 +1027,19 @@ impl eframe::App for BiLiveApp {
             } else {
                 self.base_popup_height
             };
+            let outer_h_hint =
+                compute_popup_outer_height_hint(self.bilive_hwnd, h_hint, target.monitor_dpi);
             let (phys_x, phys_y, log_x, log_y) =
-                compute_popup_position_from_metrics(&target, self.config.popup_width, h_hint);
+                compute_popup_position_from_metrics(&target, self.config.popup_width, outer_h_hint);
+            let scale = (target.monitor_dpi.max(96) as f32) / 96.0;
+            self.anchor_above_target =
+                (phys_y + (outer_h_hint * scale).round() as i32) <= target.anchor_top;
+            self.expected_outer_pos_phys = Some((phys_x, phys_y));
+            self.last_programmatic_move = Instant::now();
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                self.config.popup_width,
+                h_hint,
+            )));
             let initial_opt = target.initial_text.clone();
             let can_read = target.can_read_text;
             self.target_ctx = Some(target);
@@ -861,6 +1124,11 @@ impl eframe::App for BiLiveApp {
                         }
                     }
                 }
+                TargetTextEvent::BoundsChanged(new_top) => {
+                    if let Some(t) = &mut self.target_ctx {
+                        t.anchor_top = new_top;
+                    }
+                }
                 TargetTextEvent::Unreadable => {
                     self.target_unreadable = true;
                     self.status_text =
@@ -881,6 +1149,94 @@ impl eframe::App for BiLiveApp {
                 && self.config.hide_vi_input
             {
                 self.export_and_paste(ctx);
+            }
+        }
+
+        // 2D. Handle optional global Voice toggle hotkey
+        while let Ok(()) = self.voice_hotkey_rx.try_recv() {
+            if !self.visible {
+                let (w, h) = (self.config.popup_width, self.base_popup_height);
+                let (_px, _py, lx, ly) = centered_pos_on_cursor_monitor(w, h);
+                self.show_window(ctx, Some((lx, ly)), None, true);
+            }
+            self.show_settings = false;
+            self.show_history = false;
+            self.toggle_voice_recording(ctx);
+        }
+
+        // 2E. Handle background VoiceToApp worker events
+        while let Ok(ev) = self.voice_rx.try_recv() {
+            match ev {
+                VoiceBgEvent::Started => {
+                    self.voice_state = VoiceUiState::Recording;
+                    self.voice_blink_started = Instant::now();
+                    self.status_text = format!(
+                        "Đang nói qua {}... Bấm lại nút micro để dừng",
+                        self.config.voice.active_app.label()
+                    );
+                    ctx.request_repaint_after(Duration::from_millis(400));
+                }
+                VoiceBgEvent::StartFailed(err) => {
+                    self.voice_state = VoiceUiState::Idle;
+                    self.status_text = format!("Lỗi: {err}");
+                }
+                VoiceBgEvent::TextReady(text) => {
+                    self.voice_state = VoiceUiState::Idle;
+                    self.deliver_voice_text(ctx, &text);
+                }
+                VoiceBgEvent::FetchFailed {
+                    message,
+                    still_recording,
+                } => {
+                    self.voice_state = if still_recording {
+                        VoiceUiState::Recording
+                    } else {
+                        VoiceUiState::Idle
+                    };
+                    self.status_text = format!("Lỗi: {message}");
+                }
+                VoiceBgEvent::CalibDone(res) => {
+                    self.voice_calib_active = None;
+                    let app = self.config.voice.active_app;
+                    let prof = self.config.voice.apps.get_mut(app);
+                    let entry = prof
+                        .coord_profiles
+                        .entry(res.profile_key.clone())
+                        .or_default();
+                    let mut note = String::new();
+                    if res.size_changed {
+                        entry.mic = None;
+                        entry.input = None;
+                        entry.stop = None;
+                        note = " (cửa sổ đổi cỡ: đã xóa các nút cũ, hãy cài lại đủ)".to_string();
+                    }
+                    entry.win_x = res.win_x;
+                    entry.win_y = res.win_y;
+                    entry.win_w = res.win_w;
+                    entry.win_h = res.win_h;
+                    entry.win_maximized = res.win_maximized;
+                    entry.has_win_rect = true;
+                    match res.target {
+                        WinVoiceCalibTarget::Mic => entry.mic = Some((res.rel_x, res.rel_y)),
+                        WinVoiceCalibTarget::Input => entry.input = Some((res.rel_x, res.rel_y)),
+                        WinVoiceCalibTarget::Stop => entry.stop = Some((res.rel_x, res.rel_y)),
+                    }
+                    self.voice_pinned_hwnd = res.pinned_hwnd;
+                    self.persist_config();
+                    self.voice_settings_status = format!(
+                        "Đã lưu {} tại ({}, {}) | cửa sổ {}x{}{}",
+                        calib_target_label(res.target),
+                        res.rel_x,
+                        res.rel_y,
+                        res.win_w,
+                        res.win_h,
+                        note
+                    );
+                }
+                VoiceBgEvent::CalibFailed(err) => {
+                    self.voice_calib_active = None;
+                    self.voice_settings_status = err;
+                }
             }
         }
 
@@ -959,7 +1315,7 @@ impl eframe::App for BiLiveApp {
                 Ok(models) => {
                     let count = models.len();
                     if msg.kind != ProviderKind::DeepLByok
-                        && msg.kind != ProviderKind::GoogleTranslateWeb
+                        && msg.kind != ProviderKind::GoogleTranslate
                     {
                         let profile = self.config.profiles.get_mut(msg.kind);
                         if (profile.model.trim().is_empty()
@@ -983,18 +1339,6 @@ impl eframe::App for BiLiveApp {
                 }
             }
         }
-        while let Ok(status) = self.bridge_status_rx.try_recv() {
-            self.bridge_connected = status;
-        }
-
-        if self.visible
-            && self.show_settings
-            && self.config.active_provider == ProviderKind::GoogleTranslateWeb
-            && self.last_bridge_check.elapsed() >= Duration::from_secs(2)
-        {
-            self.refresh_bridge_status(ctx);
-        }
-
         // 4. Debounce timer check
         if let Some(since) = self.dirty_since {
             let wait = Duration::from_millis(self.config.debounce_ms);
@@ -1085,6 +1429,7 @@ impl eframe::App for BiLiveApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             // Header
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(
                     egui::RichText::new("BiLive")
                         .strong()
@@ -1095,7 +1440,7 @@ impl eframe::App for BiLiveApp {
                 if !self.show_settings && !self.show_history {
                     // Ngôn ngữ & Kiểu xuất được đưa lên thanh Header
                     egui::ComboBox::from_id_salt("lang_combo")
-                        .width(84.0)
+                        .width(74.0)
                         .selected_text(self.config.target_lang.display_name())
                         .show_ui(ui, |ui| {
                             for &lang in TargetLanguage::ALL {
@@ -1114,7 +1459,7 @@ impl eframe::App for BiLiveApp {
                         });
 
                     egui::ComboBox::from_id_salt("mode_combo")
-                        .width(78.0)
+                        .width(68.0)
                         .selected_text(output_mode_short_label(self.config.output_mode))
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
@@ -1195,6 +1540,115 @@ impl eframe::App for BiLiveApp {
                         self.trigger_rewrite(ctx);
                     }
 
+                    // Nút Micro nhập giọng nói qua Phần mềm B (tích hợp VoiceToApp)
+                    let mic_size = egui::vec2(26.0, 24.0);
+                    let mic_busy = matches!(
+                        self.voice_state,
+                        VoiceUiState::Starting | VoiceUiState::Fetching
+                    );
+                    let (mic_rect, mic_resp) = ui.allocate_exact_size(
+                        mic_size,
+                        if mic_busy {
+                            egui::Sense::hover()
+                        } else {
+                            egui::Sense::click()
+                        },
+                    );
+                    let blink_on = if self.voice_state == VoiceUiState::Recording {
+                        ctx.request_repaint_after(Duration::from_millis(400));
+                        (self.voice_blink_started.elapsed().as_millis() / 400) % 2 == 0
+                    } else {
+                        false
+                    };
+                    let (mic_fill, mic_stroke, mic_color) = match self.voice_state {
+                        VoiceUiState::Recording => (
+                            if blink_on { MIC_REC_FILL } else { MIC_REC_DIM },
+                            egui::Stroke::new(1.2_f32, MIC_REC_STROKE),
+                            egui::Color32::WHITE,
+                        ),
+                        VoiceUiState::Starting | VoiceUiState::Fetching => (
+                            ACCENT_SOFT,
+                            egui::Stroke::new(1.2_f32, ACCENT),
+                            ACCENT,
+                        ),
+                        VoiceUiState::Idle => (
+                            if mic_resp.hovered() {
+                                ACCENT_SOFT
+                            } else {
+                                egui::Color32::WHITE
+                            },
+                            if mic_resp.hovered() {
+                                egui::Stroke::new(1.2_f32, ACCENT)
+                            } else {
+                                egui::Stroke::new(1.0_f32, BORDER_INPUT)
+                            },
+                            ACCENT,
+                        ),
+                    };
+                    ui.painter().rect(
+                        mic_rect,
+                        egui::Rounding::same(6.0),
+                        mic_fill,
+                        mic_stroke,
+                    );
+                    draw_mic_icon(ui.painter(), mic_rect.shrink(3.0), mic_color);
+
+                    let active_b_label = self.config.voice.active_app.label();
+                    let mic_tip = match self.voice_state {
+                        VoiceUiState::Idle => format!(
+                            "Nói để nhập văn bản qua {active_b_label}\nBấm để bật mic · Bấm lại để lấy chữ & dịch\n(Chuột phải để đổi Phần mềm B / cài đặt)"
+                        ),
+                        VoiceUiState::Starting => format!("Đang bật mic của {active_b_label}..."),
+                        VoiceUiState::Recording => format!(
+                            "Đang ghi âm qua {active_b_label}... Bấm lại để dừng, dán vào ô nhập và dịch"
+                        ),
+                        VoiceUiState::Fetching => format!("Đang chờ {active_b_label} truyền chữ về..."),
+                    };
+                    let mic_resp = mic_resp.on_hover_text(mic_tip);
+                    if !mic_busy && mic_resp.clicked() {
+                        self.toggle_voice_recording(ctx);
+                    }
+                    mic_resp.context_menu(|ui| {
+                        if self.voice_state == VoiceUiState::Recording {
+                            if ui
+                                .button(format!("Dừng và lấy chữ từ {}", active_b_label))
+                                .clicked()
+                            {
+                                self.stop_voice_and_fetch(ctx, true);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(format!("Chỉ lấy chữ từ {} (không bấm dừng)", active_b_label))
+                                .clicked()
+                            {
+                                self.stop_voice_and_fetch(ctx, false);
+                                ui.close_menu();
+                            }
+                            if ui.button("Hủy trạng thái ghi âm").clicked() {
+                                self.voice_state = VoiceUiState::Idle;
+                                self.status_text = "Đã hủy trạng thái ghi âm".to_string();
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                        }
+                        ui.label(egui::RichText::new("Phần mềm B:").small().color(TEXT_MUTED));
+                        for &app in VoiceAppKind::ALL {
+                            let selected = self.config.voice.active_app == app;
+                            if ui.selectable_label(selected, app.label()).clicked() {
+                                self.config.voice.active_app = app;
+                                self.voice_pinned_hwnd = 0;
+                                self.persist_config();
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Cài đặt Giọng nói...").clicked() {
+                            self.show_settings = true;
+                            self.show_history = false;
+                            ui.close_menu();
+                        }
+                    });
+
                     // Nút bật/tắt nhanh chế độ Ẩn ô tiếng Việt (gõ thẳng ở ô đích)
                     let hide_btn = egui::Button::new(
                         egui::RichText::new("Ẩn ô Việt").small(),
@@ -1232,9 +1686,6 @@ impl eframe::App for BiLiveApp {
                     {
                         self.show_settings = !self.show_settings;
                         self.show_history = false;
-                        if self.show_settings {
-                            self.refresh_bridge_status(ctx);
-                        }
                     }
 
                     // Active provider icon right next to the Settings gear icon
@@ -1256,7 +1707,6 @@ impl eframe::App for BiLiveApp {
                     if icon_resp.clicked() {
                         self.show_settings = true;
                         self.show_history = false;
-                        self.refresh_bridge_status(ctx);
                     }
                     if self.show_settings || self.show_history {
                         ui.small(badge.short_name);
@@ -1299,7 +1749,14 @@ impl eframe::App for BiLiveApp {
                 let editor_font = egui::FontId::proportional(self.config.editor_font_size);
                 let avail_w = ui.available_width();
                 let wrap_width = (avail_w - 32.0).max(100.0);
-                let max_win_h = self.max_auto_window_height().max(self.base_popup_height);
+                let max_win_h = if self.anchor_above_target {
+                    self.max_auto_window_height()
+                } else {
+                    self.max_auto_window_height().max(self.base_popup_height)
+                };
+
+                let max_10_lines_h =
+                    measure_max_lines_height(ui, &editor_font, wrap_width, MAX_AUTO_LINES);
 
                 if self.config.hide_vi_input {
                     let extra_banner_h = if self.target_unreadable && self.target_ctx.is_some() {
@@ -1307,8 +1764,8 @@ impl eframe::App for BiLiveApp {
                     } else {
                         0.0
                     };
-                    let max_compact_box_h =
-                        (max_win_h - COMPACT_CHROME_H - extra_banner_h).max(MAX_EDITOR_AUTO_BOX_H);
+                    let max_compact_box_h = max_10_lines_h
+                        .min((max_win_h - COMPACT_CHROME_H - extra_banner_h).max(MIN_EDITOR_BOX_H));
                     let tr_needed = measure_editor_height_capped(
                         ui,
                         &self.translated_text,
@@ -1316,9 +1773,9 @@ impl eframe::App for BiLiveApp {
                         wrap_width,
                         max_compact_box_h,
                     );
+                    let min_h = (MIN_COMPACT_WIN_H + extra_banner_h).min(max_win_h);
                     desired_composer_win_h = Some(
-                        (tr_needed + COMPACT_CHROME_H + extra_banner_h)
-                            .clamp(MIN_COMPACT_WIN_H + extra_banner_h, max_win_h),
+                        (tr_needed + COMPACT_CHROME_H + extra_banner_h).clamp(min_h, max_win_h),
                     );
 
                     ui.horizontal(|ui| {
@@ -1434,10 +1891,21 @@ impl eframe::App for BiLiveApp {
                         );
                     });
                 } else {
-                    let vi_needed =
-                        measure_editor_height(ui, &self.vi_text, &editor_font, wrap_width);
-                    let tr_needed =
-                        measure_editor_height(ui, &self.translated_text, &editor_font, wrap_width);
+                    let two_box_cap = max_10_lines_h.min(MAX_EDITOR_AUTO_BOX_H);
+                    let vi_needed = measure_editor_height_capped(
+                        ui,
+                        &self.vi_text,
+                        &editor_font,
+                        wrap_width,
+                        two_box_cap,
+                    );
+                    let tr_needed = measure_editor_height_capped(
+                        ui,
+                        &self.translated_text,
+                        &editor_font,
+                        wrap_width,
+                        two_box_cap,
+                    );
 
                     let split = self
                         .config
@@ -1447,9 +1915,10 @@ impl eframe::App for BiLiveApp {
                         (self.base_popup_height - WINDOW_CHROME_H).max(MIN_EDITOR_BOX_H * 2.0);
                     let extra_vi = (vi_needed - base_avail_h * split).max(0.0);
                     let extra_tr = (tr_needed - base_avail_h * (1.0 - split)).max(0.0);
+                    let min_two_box_h = self.base_popup_height.min(max_win_h);
                     desired_composer_win_h = Some(
                         (self.base_popup_height + extra_vi + extra_tr)
-                            .clamp(self.base_popup_height, max_win_h),
+                            .clamp(min_two_box_h, max_win_h),
                     );
 
                     let avail_h = (ui.available_height() - 102.0).max(MIN_EDITOR_BOX_H * 2.0);
@@ -1893,149 +2362,118 @@ impl BiLiveApp {
                             self.config.active_provider = kind;
                             self.test_status.clear();
                             self.models_status.clear();
-                            if kind == ProviderKind::GoogleTranslateWeb {
-                                self.refresh_bridge_status(ctx);
-                            }
                         }
                     });
 
                     let active_kind = self.config.active_provider;
 
-                    if active_kind == ProviderKind::GoogleTranslateWeb {
-                        let (ext_ok, tab_ok) = self.bridge_connected;
-                        ui.add_space(4.0);
-                        ui.label(format!(
-                            "1. Extension Chrome/Edge: {}",
-                            if ext_ok {
-                                "Đã kết nối ✓"
-                            } else {
-                                "Chưa kết nối"
-                            }
-                        ));
-                        ui.label(format!(
-                            "2. Tab translate.google.com: {}",
-                            if tab_ok {
-                                "Đang mở ✓"
-                            } else {
-                                "Chưa thấy tab mở"
-                            }
-                        ));
+                    if active_kind.requires_api_key() {
+                        ui.horizontal(|ui| {
+                            ui.label("API Key:");
+                            let key_ref = &mut self.config.active_profile_mut().api_key;
+                            ui.add(egui::TextEdit::singleline(key_ref).password(true));
+                        });
+                        if secret_store_available() {
+                            ui.label(
+                                egui::RichText::new("🔒 API key lưu mã hóa trong Windows Credential Manager, không ghi vào config.toml.")
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                    }
+
+                    if active_kind == ProviderKind::GoogleTranslate {
                         ui.label(
-                            egui::RichText::new("Mở chrome://extensions (hoặc edge://extensions) → bật Developer mode → Load unpacked thư mục 'chrome_extension' cạnh BiLive.exe → mở 1 tab Google Translate.")
+                            egui::RichText::new("Dịch trực tiếp qua Google Translate (miễn phí, không cần API Key hay Extension).")
                                 .small()
                                 .color(TEXT_MUTED),
                         );
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("Mở tab Google Translate").clicked() {
-                                let _ = std::process::Command::new("cmd")
-                                    .args([
-                                        "/C",
-                                        "start",
-                                        "",
-                                        "https://translate.google.com/?sl=vi&tl=en&op=translate",
-                                    ])
-                                    .spawn();
-                            }
-                            if ui.button("Mở thư mục chrome_extension").clicked() {
-                                if let Some(dir) = find_extension_dir() {
-                                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
-                                }
-                            }
-                            if ui.button("Làm mới trạng thái").clicked() {
-                                self.refresh_bridge_status(ctx);
-                            }
-                        });
-                    } else {
-                        if active_kind.requires_api_key() {
-                            ui.horizontal(|ui| {
-                                ui.label("API Key:");
-                                let key_ref = &mut self.config.active_profile_mut().api_key;
-                                ui.add(egui::TextEdit::singleline(key_ref).password(true));
-                            });
-                            if secret_store_available() {
-                                ui.label(
-                                    egui::RichText::new("🔒 API key lưu mã hóa trong Windows Credential Manager, không ghi vào config.toml.")
-                                        .small()
-                                        .color(TEXT_MUTED),
-                                );
-                            }
-                        }
+                    }
 
-                        if active_kind != ProviderKind::DeepLByok {
-                            let fetched_list = self.discovered_models.get(&active_kind).cloned();
-                            ui.horizontal(|ui| {
-                                ui.label("Model:");
-                                let model_ref = &mut self.config.active_profile_mut().model;
-                                ui.text_edit_singleline(model_ref);
-                                if let Some(models) = fetched_list {
-                                    egui::ComboBox::from_id_salt("discovered_models_combo")
-                                        .selected_text("Chọn model khả dụng")
-                                        .show_ui(ui, |ui| {
-                                            for m in &models {
-                                                ui.selectable_value(model_ref, m.clone(), m);
-                                            }
-                                        });
-                                }
-                            });
-                        }
-
+                    if !matches!(
+                        active_kind,
+                        ProviderKind::DeepLByok | ProviderKind::GoogleTranslate
+                    ) {
+                        let fetched_list = self.discovered_models.get(&active_kind).cloned();
                         ui.horizontal(|ui| {
-                            ui.label("Endpoint:");
-                            ui.text_edit_singleline(&mut self.config.active_profile_mut().endpoint);
-                        });
-
-                        if active_kind == ProviderKind::OpenAiByok {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new("Preset:").small().color(TEXT_MUTED));
-                                if ui.small_button("OpenAI").clicked() {
-                                    let p = self.config.active_profile_mut();
-                                    p.endpoint =
-                                        "https://api.openai.com/v1/chat/completions".to_string();
-                                    p.model = "gpt-4o-mini".to_string();
-                                }
-                                if ui.small_button("NVIDIA NIM").clicked() {
-                                    let p = self.config.active_profile_mut();
-                                    p.endpoint =
-                                        "https://integrate.api.nvidia.com/v1/chat/completions"
-                                            .to_string();
-                                    p.model = "meta/llama-3.3-70b-instruct".to_string();
-                                }
-                                if ui.small_button("OpenRouter").clicked() {
-                                    let p = self.config.active_profile_mut();
-                                    p.endpoint =
-                                        "https://openrouter.ai/api/v1/chat/completions".to_string();
-                                    p.model = "google/gemini-2.5-flash".to_string();
-                                }
-                                if ui.small_button("Groq").clicked() {
-                                    let p = self.config.active_profile_mut();
-                                    p.endpoint =
-                                        "https://api.groq.com/openai/v1/chat/completions"
-                                            .to_string();
-                                    p.model = "llama-3.3-70b-versatile".to_string();
-                                }
-                            });
-                        }
-
-                        if active_kind == ProviderKind::DeepLByok {
-                            ui.horizontal(|ui| {
-                                ui.label("DeepL EN:");
-                                egui::ComboBox::from_id_salt("deepl_en_variant")
-                                    .selected_text(&self.config.deepl_english_variant)
+                            ui.label("Model:");
+                            let model_ref = &mut self.config.active_profile_mut().model;
+                            ui.text_edit_singleline(model_ref);
+                            if let Some(models) = fetched_list {
+                                egui::ComboBox::from_id_salt("discovered_models_combo")
+                                    .selected_text("Chọn model khả dụng")
                                     .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.config.deepl_english_variant,
-                                            "EN-US".to_string(),
-                                            "EN-US (American)",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.config.deepl_english_variant,
-                                            "EN-GB".to_string(),
-                                            "EN-GB (British)",
-                                        );
+                                        for m in &models {
+                                            ui.selectable_value(model_ref, m.clone(), m);
+                                        }
                                     });
-                            });
-                        }
+                            }
+                        });
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label("Endpoint:");
+                        let hint = if active_kind == ProviderKind::GoogleTranslate {
+                            "Để trống = mặc định (translate.google.com)"
+                        } else {
+                            ""
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.config.active_profile_mut().endpoint)
+                                .hint_text(hint),
+                        );
+                    });
+
+                    if active_kind == ProviderKind::OpenAiByok {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("Preset:").small().color(TEXT_MUTED));
+                            if ui.small_button("OpenAI").clicked() {
+                                let p = self.config.active_profile_mut();
+                                p.endpoint =
+                                    "https://api.openai.com/v1/chat/completions".to_string();
+                                p.model = "gpt-4o-mini".to_string();
+                            }
+                            if ui.small_button("NVIDIA NIM").clicked() {
+                                let p = self.config.active_profile_mut();
+                                p.endpoint =
+                                    "https://integrate.api.nvidia.com/v1/chat/completions"
+                                        .to_string();
+                                p.model = "meta/llama-3.3-70b-instruct".to_string();
+                            }
+                            if ui.small_button("OpenRouter").clicked() {
+                                let p = self.config.active_profile_mut();
+                                p.endpoint =
+                                    "https://openrouter.ai/api/v1/chat/completions".to_string();
+                                p.model = "google/gemini-2.5-flash".to_string();
+                            }
+                            if ui.small_button("Groq").clicked() {
+                                let p = self.config.active_profile_mut();
+                                p.endpoint =
+                                    "https://api.groq.com/openai/v1/chat/completions"
+                                        .to_string();
+                                p.model = "llama-3.3-70b-versatile".to_string();
+                            }
+                        });
+                    }
+
+                    if active_kind == ProviderKind::DeepLByok {
+                        ui.horizontal(|ui| {
+                            ui.label("DeepL EN:");
+                            egui::ComboBox::from_id_salt("deepl_en_variant")
+                                .selected_text(&self.config.deepl_english_variant)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.config.deepl_english_variant,
+                                        "EN-US".to_string(),
+                                        "EN-US (American)",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.config.deepl_english_variant,
+                                        "EN-GB".to_string(),
+                                        "EN-GB (British)",
+                                    );
+                                });
+                        });
                     }
                 });
 
@@ -2105,9 +2543,271 @@ impl BiLiveApp {
                 });
 
                 ui.add_space(6.0);
+                section_card_frame().show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Nhập giọng nói (Phần mềm B — VoiceToApp)")
+                            .strong()
+                            .size(12.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    let mut voice_changed = false;
+                    let cur_app = self.config.voice.active_app;
+                    ui.horizontal(|ui| {
+                        ui.label("Phần mềm B:");
+                        egui::ComboBox::from_id_salt("voice_app_combo")
+                            .selected_text(cur_app.label())
+                            .show_ui(ui, |ui| {
+                                for &app in VoiceAppKind::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.voice.active_app,
+                                            app,
+                                            app.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.voice_pinned_hwnd = 0;
+                                        self.voice_window_choices.clear();
+                                        self.voice_show_window_picker = false;
+                                        voice_changed = true;
+                                    }
+                                }
+                            });
+                        if ui.button("Chọn cửa sổ B...").clicked() {
+                            self.voice_window_choices =
+                                list_b_windows(to_win_app(self.config.voice.active_app));
+                            self.voice_show_window_picker = !self.voice_show_window_picker;
+                        }
+                    });
+
+                    if self.voice_show_window_picker {
+                        if self.voice_window_choices.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Không thấy cửa sổ {} nào đang mở.",
+                                    self.config.voice.active_app.label()
+                                ))
+                                .small()
+                                .color(TEXT_MUTED),
+                            );
+                        } else {
+                            for w in &self.voice_window_choices {
+                                let is_pinned = self.voice_pinned_hwnd == w.hwnd;
+                                let label = if is_pinned {
+                                    format!("[Đang ghim] {} | {}", w.process_name, w.title)
+                                } else {
+                                    format!("{} | {}", w.process_name, w.title)
+                                };
+                                if ui.selectable_label(is_pinned, label).clicked() {
+                                    self.voice_pinned_hwnd = if is_pinned { 0 } else { w.hwnd };
+                                }
+                            }
+                            if self.voice_pinned_hwnd != 0 && ui.small_button("Bỏ ghim").clicked() {
+                                self.voice_pinned_hwnd = 0;
+                            }
+                        }
+                    }
+
+                    let active_app = self.config.voice.active_app;
+                    let sig = display_signature();
+                    let friendly_mon = display_friendly_name();
+                    let cur_mode = self.config.voice.apps.get(active_app).control_mode;
+                    ui.horizontal(|ui| {
+                        ui.label("Cách điều khiển:");
+                        egui::ComboBox::from_id_salt("voice_mode_combo")
+                            .selected_text(cur_mode.label())
+                            .show_ui(ui, |ui| {
+                                for mode in [VoiceControlMode::Hotkey, VoiceControlMode::Coord] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.voice.apps.get_mut(active_app).control_mode,
+                                            mode,
+                                            mode.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        voice_changed = true;
+                                    }
+                                }
+                            });
+                    });
+
+                    if cur_mode == VoiceControlMode::Hotkey {
+                        let app_prof = self.config.voice.apps.get_mut(active_app);
+                        ui.horizontal(|ui| {
+                            ui.label("Phím bật/tắt mic:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut app_prof.mic_key)
+                                        .desired_width(110.0)
+                                        .hint_text("VD: Ctrl+M"),
+                                )
+                                .changed()
+                            {
+                                voice_changed = true;
+                            }
+                            ui.label(egui::RichText::new("(VD: Agy = Ctrl+M)").small().color(TEXT_MUTED));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Phím focus ô nhập:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut app_prof.input_key)
+                                        .desired_width(110.0)
+                                        .hint_text("VD: Ctrl+L"),
+                                )
+                                .changed()
+                            {
+                                voice_changed = true;
+                            }
+                            ui.label(egui::RichText::new("(tùy chọn, VD: Ctrl+L)").small().color(TEXT_MUTED));
+                        });
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!("Profile màn hình: {friendly_mon}"))
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                        let calib_busy = self.voice_calib_active.is_some();
+                        let lay_opt = self
+                            .config
+                            .voice
+                            .apps
+                            .get(active_app)
+                            .coord_profiles
+                            .get(&sig)
+                            .cloned();
+                        let fmt_pt = |pt: Option<(i32, i32)>| match pt {
+                            Some((x, y)) => format!("đã cài ({x}, {y})"),
+                            None => "chưa cài".to_string(),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Nút MIC: {}", fmt_pt(lay_opt.as_ref().and_then(|l| l.mic))));
+                            if ui.add_enabled(!calib_busy, egui::Button::new("Cài").small()).clicked() {
+                                self.start_voice_calib(ctx, WinVoiceCalibTarget::Mic);
+                            }
+                            ui.label(format!("Ô nhập: {}", fmt_pt(lay_opt.as_ref().and_then(|l| l.input))));
+                            if ui.add_enabled(!calib_busy, egui::Button::new("Cài").small()).clicked() {
+                                self.start_voice_calib(ctx, WinVoiceCalibTarget::Input);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Nút DỪNG: {}", fmt_pt(lay_opt.as_ref().and_then(|l| l.stop))));
+                            if ui.add_enabled(!calib_busy, egui::Button::new("Cài").small()).clicked() {
+                                self.start_voice_calib(ctx, WinVoiceCalibTarget::Stop);
+                            }
+                            if lay_opt.as_ref().and_then(|l| l.stop).is_some()
+                                && ui.small_button("Xóa nút DỪNG").clicked()
+                            {
+                                if let Some(p) = self
+                                    .config
+                                    .voice
+                                    .apps
+                                    .get_mut(active_app)
+                                    .coord_profiles
+                                    .get_mut(&sig)
+                                {
+                                    p.stop = None;
+                                    voice_changed = true;
+                                }
+                            }
+                            if let Some(ref lay) = lay_opt {
+                                if lay.has_win_rect && ui.small_button("Đưa B về vị trí").clicked() {
+                                    match arrange_b_window(
+                                        to_win_app(active_app),
+                                        self.voice_pinned_hwnd,
+                                        &to_win_layout(lay),
+                                    ) {
+                                        Ok(hwnd) => {
+                                            self.voice_pinned_hwnd = hwnd;
+                                            self.voice_settings_status = format!(
+                                                "Đã đưa {} về vị trí đã lưu ✓",
+                                                active_app.label()
+                                            );
+                                        }
+                                        Err(e) => self.voice_settings_status = format!("Lỗi: {e}"),
+                                    }
+                                }
+                            }
+                        });
+                        if ui
+                            .checkbox(
+                                &mut self.config.voice.auto_layout,
+                                "Tự đưa cửa sổ B về vị trí đã lưu (chế độ tọa độ)",
+                            )
+                            .changed()
+                        {
+                            voice_changed = true;
+                        }
+                    }
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut self.config.voice.keep_clipboard, "Bảo toàn clipboard gốc")
+                            .changed()
+                        {
+                            voice_changed = true;
+                        }
+                        if ui
+                            .checkbox(&mut self.config.voice.beep, "Phát tiếng bíp")
+                            .changed()
+                        {
+                            voice_changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut self.config.voice.hotkey_enabled,
+                                "Phím tắt toàn cục bật/tắt ghi âm:",
+                            )
+                            .on_hover_text(
+                                "Tắt mặc định để tránh đụng phím F8 nếu bạn vẫn chạy VoiceToApp ngoài.",
+                            )
+                            .changed()
+                        {
+                            voice_changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.config.voice.hotkey)
+                                    .desired_width(80.0),
+                            )
+                            .changed()
+                        {
+                            voice_changed = true;
+                        }
+                        if ui.small_button("Nạp từ VoiceToApp").clicked() {
+                            if let Some(data) = import_voicetoapp_inis() {
+                                apply_imported_ini(&mut self.config.voice, &data);
+                                voice_changed = true;
+                                self.voice_settings_status = format!(
+                                    "Đã nạp cấu hình từ VoiceToApp (đang chọn {}) ✓",
+                                    self.config.voice.active_app.label()
+                                );
+                            } else {
+                                self.voice_settings_status =
+                                    "Không tìm thấy dữ liệu trong %LOCALAPPDATA%\\VoiceToApp".to_string();
+                            }
+                        }
+                    });
+
+                    if voice_changed {
+                        self.persist_config();
+                    }
+                    if !self.voice_settings_status.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.voice_settings_status)
+                                .small()
+                                .color(status_color(&self.voice_settings_status)),
+                        );
+                    }
+                });
+
+                ui.add_space(6.0);
                 let active_kind = self.config.active_provider;
                 ui.horizontal_wrapped(|ui| {
-                    if active_kind != ProviderKind::GoogleTranslateWeb
+                    if active_kind != ProviderKind::GoogleTranslate
                         && ui.button("Kiểm tra model khả dụng").clicked()
                     {
                         self.trigger_fetch_models(ctx);
@@ -2170,6 +2870,7 @@ impl BiLiveApp {
                                 ui.add_space(2.0);
                                 for line in [
                                     "• Ctrl+Shift+Click vào ô chat/email để mở khung dịch tại chỗ.",
+                                    "• Nút Micro: bật/dừng nói qua Phần mềm B (Agy/Claude/Gemini/GPT) rồi tự dịch.",
                                     "• Ẩn ô Việt: gõ thẳng ở app đích, chọn Toàn bộ ô / Chỉ phần mới.",
                                     "• Ctrl+Enter: Xuất & dán/thay thế vào ô đích (giữ bản xuất ở Clipboard).",
                                     "• Esc / X: Ẩn xuống khay; Ctrl+H: Lịch sử; Ctrl+−/=: Cỡ chữ.",
@@ -2241,13 +2942,22 @@ fn output_mode_short_label(mode: OutputMode) -> &'static str {
     }
 }
 
-fn measure_editor_height(
+fn measure_max_lines_height(
     ui: &egui::Ui,
-    text: &str,
     font: &egui::FontId,
     wrap_width: f32,
+    max_lines: usize,
 ) -> f32 {
-    measure_editor_height_capped(ui, text, font, wrap_width, MAX_EDITOR_AUTO_BOX_H)
+    let lines = std::iter::repeat("Ag")
+        .take(max_lines.max(1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text_h = ui.fonts(|f| {
+        f.layout(lines, font.clone(), egui::Color32::TRANSPARENT, wrap_width)
+            .size()
+            .y
+    });
+    (text_h + 16.0).max(MIN_EDITOR_BOX_H)
 }
 
 fn measure_editor_height_capped(
@@ -2365,22 +3075,6 @@ fn pick_preferred_chat_model(models: &[String]) -> Option<String> {
         .or_else(|| models.first().cloned())
 }
 
-fn find_extension_dir() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join("chrome_extension");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-    }
-    let cwd_candidate = PathBuf::from("extension");
-    if cwd_candidate.exists() {
-        return Some(cwd_candidate);
-    }
-    None
-}
-
 const SCRIPT_JA: u8 = 1;
 const SCRIPT_ZH: u8 = 2;
 const SCRIPT_KO: u8 = 4;
@@ -2437,6 +3131,20 @@ fn script_mask(text: &str) -> u8 {
         mask &= !SCRIPT_ZH;
     }
     mask
+}
+
+fn window_frame_logical_h(hwnd: isize, scale: f32) -> f32 {
+    if let Some((_, _, _, _, frame_extra_h)) = window_rect_metrics(hwnd) {
+        if frame_extra_h > 0 {
+            return frame_extra_h as f32 / scale.max(1.0);
+        }
+    }
+    32.0
+}
+
+pub fn compute_popup_outer_height_hint(hwnd: isize, inner_h: f32, dpi: u32) -> f32 {
+    let scale = (dpi.max(96) as f32) / 96.0;
+    inner_h + window_frame_logical_h(hwnd, scale)
 }
 
 /// Returns `(phys_x, phys_y, logical_x, logical_y)` for positioning the popup cleanly

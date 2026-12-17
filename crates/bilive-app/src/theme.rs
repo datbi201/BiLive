@@ -12,6 +12,9 @@ pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x03, 0x69, 0xA1);
 pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0xE0, 0xF2, 0xFE);
 pub const REWRITE_ACCENT: Color32 = Color32::from_rgb(0x7C, 0x3A, 0xED);
 pub const REWRITE_SOFT: Color32 = Color32::from_rgb(0xF3, 0xEE, 0xFF);
+pub const MIC_REC_FILL: Color32 = Color32::from_rgb(0xE5, 0x39, 0x35);
+pub const MIC_REC_DIM: Color32 = Color32::from_rgb(0x99, 0x1B, 0x1B);
+pub const MIC_REC_STROKE: Color32 = Color32::from_rgb(0xB9, 0x1C, 0x1C);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0x0F, 0x17, 0x2A);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x47, 0x55, 0x69);
@@ -159,5 +162,49 @@ pub fn draw_rewrite_wand_icon(painter: &egui::Painter, rect: Rect, color: Color3
     painter.line_segment(
         [Pos2::new(c2.x, c2.y - arm2), Pos2::new(c2.x, c2.y + arm2)],
         Stroke::new(1.2_f32, color),
+    );
+}
+
+/// Draws a crisp vector microphone icon for the toolbar Voice-to-App toggle button.
+pub fn draw_mic_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink(2.0);
+    let cx = r.center().x;
+    let w = r.width();
+    let h = r.height();
+
+    // Capsule body of microphone
+    let cap_w = (w * 0.34).max(4.5);
+    let cap_h = (h * 0.50).max(6.5);
+    let cap_top = r.top() + h * 0.06;
+    let cap_rect = Rect::from_min_size(
+        Pos2::new(cx - cap_w * 0.5, cap_top),
+        Vec2::new(cap_w, cap_h),
+    );
+    painter.rect_filled(cap_rect, Rounding::same(cap_w * 0.5), color);
+
+    // U-shaped cradle arc around lower half of capsule
+    let arc_cy = cap_top + cap_h * 0.62;
+    let arc_rx = cap_w * 0.88;
+    let arc_ry = h * 0.27;
+    let mut arc_pts = Vec::with_capacity(13);
+    for i in 0..=12 {
+        let theta = std::f32::consts::PI * (i as f32 / 12.0); // 0 -> PI (right down through bottom to left)
+        let x = cx + arc_rx * theta.cos();
+        let y = arc_cy + arc_ry * theta.sin();
+        arc_pts.push(Pos2::new(x, y));
+    }
+    painter.add(egui::Shape::line(arc_pts, Stroke::new(1.5_f32, color)));
+
+    // Stem and base stand
+    let arc_bottom = arc_cy + arc_ry;
+    let base_y = r.bottom() - h * 0.06;
+    painter.line_segment(
+        [Pos2::new(cx, arc_bottom), Pos2::new(cx, base_y)],
+        Stroke::new(1.5_f32, color),
+    );
+    let base_half = (w * 0.24).max(3.5);
+    painter.line_segment(
+        [Pos2::new(cx - base_half, base_y), Pos2::new(cx + base_half, base_y)],
+        Stroke::new(1.5_f32, color),
     );
 }

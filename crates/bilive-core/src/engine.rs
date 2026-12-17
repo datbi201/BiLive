@@ -281,6 +281,7 @@ impl TranslatorEngine {
                     out.len(),
                     missing.len()
                 ),
+                Err(e) if e.is::<crate::http::RateLimitedError>() => return Err(e),
                 Err(e) => tracing::warn!("Dịch theo lô lỗi ({e}); chuyển sang dịch từng câu"),
             }
         }
@@ -573,7 +574,7 @@ mod tests {
         });
         let provider: Arc<dyn TranslationProvider> = raw.clone();
         let mut engine = TranslatorEngine::new();
-        let s = sig(ProviderKind::GoogleTranslateWeb, "tab");
+        let s = sig(ProviderKind::GoogleTranslate, "direct");
         let out = engine
             .translate_incremental(&provider, &s, "Một. Hai. Ba.", TargetLanguage::English, Tone::Casual)
             .await

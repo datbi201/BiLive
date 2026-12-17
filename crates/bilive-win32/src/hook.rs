@@ -11,7 +11,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT,
+    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetAncestor, GetForegroundWindow, GetMessageW,
@@ -35,8 +35,10 @@ pub(crate) enum WorkerMsg {
 struct HookState {
     enabled: Arc<AtomicBool>,
     active_target_hwnd: Arc<AtomicIsize>,
+    voice_hotkey_spec: Arc<AtomicU32>,
     worker_tx: Sender<WorkerMsg>,
     export_tx: Sender<()>,
+    voice_hotkey_tx: Sender<()>,
     export_wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -44,6 +46,7 @@ static HOOK_STATE: OnceLock<HookState> = OnceLock::new();
 static WORKER_TX: OnceLock<Sender<WorkerMsg>> = OnceLock::new();
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static SWALLOW_NEXT_RETURN_UP: AtomicBool = AtomicBool::new(false);
+static SWALLOW_NEXT_VOICE_VK: AtomicU32 = AtomicU32::new(0);
 
 unsafe extern "system" fn low_level_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && wparam.0 as u32 == WM_LBUTTONDOWN {
@@ -69,8 +72,42 @@ unsafe extern "system" fn low_level_keyboard_proc(
     if code >= 0 {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let is_injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
+        let msg = wparam.0 as u32;
+        if !is_injected {
+            let vk = kb.vkCode as u16;
+            if let Some(st) = HOOK_STATE.get() {
+                let spec = st.voice_hotkey_spec.load(Ordering::Relaxed);
+                if spec != 0 && st.enabled.load(Ordering::Relaxed) {
+                    let want_vk = (spec & 0xFFFF) as u16;
+                    let want_mods = ((spec >> 16) & 0xFF) as u8;
+                    if vk == want_vk {
+                        if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                            if SWALLOW_NEXT_VOICE_VK.load(Ordering::SeqCst) == vk as u32 {
+                                SWALLOW_NEXT_VOICE_VK.store(0, Ordering::SeqCst);
+                                return LRESULT(1);
+                            }
+                        } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                            let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                            let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                            let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                            let win = ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0)
+                                || ((GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0);
+                            let cur_mods = (ctrl as u8)
+                                | ((alt as u8) << 1)
+                                | ((shift as u8) << 2)
+                                | ((win as u8) << 3);
+                            if cur_mods == want_mods {
+                                SWALLOW_NEXT_VOICE_VK.store(vk as u32, Ordering::SeqCst);
+                                let _ = st.voice_hotkey_tx.send(());
+                                (st.export_wake)();
+                                return LRESULT(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if !is_injected && kb.vkCode as u16 == VK_RETURN.0 {
-            let msg = wparam.0 as u32;
             if msg == WM_KEYUP || msg == WM_SYSKEYUP {
                 if SWALLOW_NEXT_RETURN_UP.swap(false, Ordering::SeqCst) {
                     return LRESULT(1);
@@ -142,6 +179,7 @@ pub fn shutdown_mouse_hook() {
 pub struct TargetSyncController {
     worker_tx: Sender<WorkerMsg>,
     active_target_hwnd: Arc<AtomicIsize>,
+    voice_hotkey_spec: Arc<AtomicU32>,
 }
 
 impl TargetSyncController {
@@ -160,8 +198,21 @@ impl TargetSyncController {
 
     pub fn set_intercept_ctrl_enter_hwnd(&self, hwnd: isize) {
         let prev = self.active_target_hwnd.swap(hwnd, Ordering::SeqCst);
-        if (prev != 0) != (hwnd != 0) {
-            set_keyboard_hook_enabled(hwnd != 0);
+        let voice_on = self.voice_hotkey_spec.load(Ordering::SeqCst) != 0;
+        let prev_want = (prev != 0) || voice_on;
+        let next_want = (hwnd != 0) || voice_on;
+        if prev_want != next_want {
+            set_keyboard_hook_enabled(next_want);
+        }
+    }
+
+    pub fn set_voice_hotkey(&self, spec: u32) {
+        let prev = self.voice_hotkey_spec.swap(spec, Ordering::SeqCst);
+        let target_on = self.active_target_hwnd.load(Ordering::SeqCst) != 0;
+        let prev_want = target_on || (prev != 0);
+        let next_want = target_on || (spec != 0);
+        if prev_want != next_want {
+            set_keyboard_hook_enabled(next_want);
         }
     }
 }
@@ -172,12 +223,14 @@ pub fn spawn_hook_thread(
     out_tx: Sender<TargetInputContext>,
     text_tx: Sender<TargetTextEvent>,
     export_tx: Sender<()>,
+    voice_hotkey_tx: Sender<()>,
     wake: TriggerWakeCallback,
     repaint_wake: Arc<dyn Fn() + Send + Sync>,
 ) -> TargetSyncController {
     let (worker_tx, worker_rx) = mpsc::channel::<WorkerMsg>();
     let _ = WORKER_TX.set(worker_tx.clone());
     let active_target_hwnd = Arc::new(AtomicIsize::new(0));
+    let voice_hotkey_spec = Arc::new(AtomicU32::new(0));
 
     // Separate STA worker thread runs UI Automation inspection + optional target text polling
     // so WH_MOUSE_LL / WH_KEYBOARD_LL never block OS input and COM objects remain thread-affine.
@@ -190,6 +243,7 @@ pub fn spawn_hook_thread(
         let mut watching = false;
         let mut active_target: Option<ActiveTargetHandle> = None;
         let mut last_sent: Option<String> = None;
+        let mut last_anchor_top: Option<i32> = None;
         let mut unreadable_streak: u8 = 0;
         let mut unreadable_notified = false;
 
@@ -221,6 +275,7 @@ pub fn spawn_hook_thread(
                     WorkerMsg::Click(x, y) => {
                         if let Some((ctx, handle)) = inspect_input_with_handle(x, y, uia.as_ref()) {
                             last_sent = ctx.initial_text.clone();
+                            last_anchor_top = Some(ctx.anchor_top);
                             unreadable_streak = 0;
                             unreadable_notified = false;
                             active_target = Some(handle);
@@ -244,6 +299,7 @@ pub fn spawn_hook_thread(
                     WorkerMsg::ClearTarget => {
                         active_target = None;
                         last_sent = None;
+                        last_anchor_top = None;
                         watching = false;
                         unreadable_streak = 0;
                         unreadable_notified = false;
@@ -260,7 +316,21 @@ pub fn spawn_hook_thread(
 
             if watching {
                 if let (Some(target), Some(uia_ref)) = (active_target.as_mut(), uia.as_ref()) {
-                    match target.read_text(uia_ref) {
+                    let poll_res = target.read_text(uia_ref);
+                    if !matches!(poll_res, TargetPollOutcome::TargetClosed) {
+                        if let Some(cur_top) = target.current_anchor_top() {
+                            let changed = match last_anchor_top {
+                                Some(prev) => (cur_top - prev).abs() >= 4,
+                                None => true,
+                            };
+                            if changed {
+                                last_anchor_top = Some(cur_top);
+                                let _ = text_tx.send(TargetTextEvent::BoundsChanged(cur_top));
+                                worker_repaint();
+                            }
+                        }
+                    }
+                    match poll_res {
                         TargetPollOutcome::Text(txt) => {
                             unreadable_streak = 0;
                             unreadable_notified = false;
@@ -280,6 +350,7 @@ pub fn spawn_hook_thread(
                         }
                         TargetPollOutcome::TargetClosed => {
                             active_target = None;
+                            last_anchor_top = None;
                             watching = false;
                             let _ = text_tx.send(TargetTextEvent::TargetClosed);
                             worker_repaint();
@@ -294,8 +365,10 @@ pub fn spawn_hook_thread(
     let _ = HOOK_STATE.set(HookState {
         enabled,
         active_target_hwnd: active_target_hwnd.clone(),
+        voice_hotkey_spec: voice_hotkey_spec.clone(),
         worker_tx: worker_tx.clone(),
         export_tx,
+        voice_hotkey_tx,
         export_wake: repaint_wake,
     });
 
@@ -342,6 +415,7 @@ pub fn spawn_hook_thread(
                     }
                 } else if !want_kb {
                     SWALLOW_NEXT_RETURN_UP.store(false, Ordering::SeqCst);
+                    SWALLOW_NEXT_VOICE_VK.store(0, Ordering::SeqCst);
                     if let Some(h) = current_kb_hook.take() {
                         let _ = UnhookWindowsHookEx(h);
                     }
@@ -367,5 +441,6 @@ pub fn spawn_hook_thread(
     TargetSyncController {
         worker_tx,
         active_target_hwnd,
+        voice_hotkey_spec,
     }
 }

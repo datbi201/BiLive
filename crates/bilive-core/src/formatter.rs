@@ -64,6 +64,40 @@ pub fn compose_with_baseline(baseline: &str, replacement: &str, sync_new_only: b
     }
 }
 
+/// Nối văn bản nhận từ Phần mềm B vào cuối nội dung hiện có trong ô nhập liệu.
+pub fn append_voice_text(existing: &str, incoming: &str) -> String {
+    let cleaned = incoming.trim_matches(|c| c == '\r' || c == '\n');
+    if cleaned.trim().is_empty() {
+        return existing.to_string();
+    }
+    if existing.is_empty() {
+        return cleaned.to_string();
+    }
+    if existing.ends_with(|c: char| c.is_whitespace())
+        || cleaned.starts_with(|c: char| c.is_whitespace())
+    {
+        format!("{existing}{cleaned}")
+    } else {
+        format!("{existing} {cleaned}")
+    }
+}
+
+/// Tạo đoạn văn bản để dán vào cuối ô nhập liệu đích (thêm dấu cách đầu nếu cần).
+pub fn voice_paste_suffix(existing_target: &str, incoming: &str) -> String {
+    let cleaned = incoming.trim_matches(|c| c == '\r' || c == '\n');
+    if cleaned.trim().is_empty() {
+        return String::new();
+    }
+    if existing_target.is_empty()
+        || existing_target.ends_with(|c: char| c.is_whitespace())
+        || cleaned.starts_with(|c: char| c.is_whitespace())
+    {
+        cleaned.to_string()
+    } else {
+        format!(" {cleaned}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +213,18 @@ mod tests {
             compose_with_baseline("Hi John, ", "let's meet at 3pm", false),
             "let's meet at 3pm"
         );
+    }
+
+    #[test]
+    fn appends_voice_text_with_smart_spacing() {
+        assert_eq!(append_voice_text("", "Xin chào\r\n"), "Xin chào");
+        assert_eq!(append_voice_text("Xin chào", "bạn khỏe không"), "Xin chào bạn khỏe không");
+        assert_eq!(append_voice_text("Xin chào ", "bạn"), "Xin chào bạn");
+        assert_eq!(append_voice_text("Dòng 1\n", "Dòng 2"), "Dòng 1\nDòng 2");
+        assert_eq!(append_voice_text("Giữ nguyên", "  \r\n "), "Giữ nguyên");
+
+        assert_eq!(voice_paste_suffix("", "Xin chào"), "Xin chào");
+        assert_eq!(voice_paste_suffix("Alo", "bạn ơi"), " bạn ơi");
+        assert_eq!(voice_paste_suffix("Alo ", "bạn ơi"), "bạn ơi");
     }
 }

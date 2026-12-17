@@ -10,6 +10,8 @@ pub mod secrets;
 pub mod tray;
 #[cfg(windows)]
 pub mod uia;
+#[cfg(windows)]
+pub mod voice;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver};
@@ -35,6 +37,7 @@ pub struct TargetInputContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetTextEvent {
     Text(String),
+    BoundsChanged(i32),
     Unreadable,
     TargetClosed,
 }
@@ -52,6 +55,7 @@ impl TargetSyncController {
     pub fn reset_last_text(&self, _text: Option<String>) {}
     pub fn clear_target(&self) {}
     pub fn set_intercept_ctrl_enter_hwnd(&self, _hwnd: isize) {}
+    pub fn set_voice_hotkey(&self, _spec: u32) {}
 }
 
 #[cfg(windows)]
@@ -106,6 +110,7 @@ pub fn start_ctrl_shift_click_listener(
     _tx: mpsc::Sender<TargetInputContext>,
     _text_tx: mpsc::Sender<TargetTextEvent>,
     _export_tx: mpsc::Sender<()>,
+    _voice_hotkey_tx: mpsc::Sender<()>,
     _wake: TriggerWakeCallback,
     _repaint_wake: RepaintWakeCallback,
 ) -> TargetSyncController {
@@ -118,10 +123,19 @@ pub fn start_ctrl_shift_click_listener(
     tx: mpsc::Sender<TargetInputContext>,
     text_tx: mpsc::Sender<TargetTextEvent>,
     export_tx: mpsc::Sender<()>,
+    voice_hotkey_tx: mpsc::Sender<()>,
     wake: TriggerWakeCallback,
     repaint_wake: RepaintWakeCallback,
 ) -> TargetSyncController {
-    hook::spawn_hook_thread(enabled, tx, text_tx, export_tx, wake, repaint_wake)
+    hook::spawn_hook_thread(
+        enabled,
+        tx,
+        text_tx,
+        export_tx,
+        voice_hotkey_tx,
+        wake,
+        repaint_wake,
+    )
 }
 
 #[cfg(not(windows))]
@@ -140,6 +154,24 @@ pub fn paste_into_target(_hwnd: isize, _text: &str) -> Result<(), String> {
 #[cfg(windows)]
 pub fn paste_into_target(hwnd: isize, text: &str) -> Result<(), String> {
     paste::paste_bilingual_text(hwnd, text)
+}
+
+#[cfg(not(windows))]
+pub fn paste_into_target_preserving_clipboard(
+    _hwnd: isize,
+    _text: &str,
+    _keep_clipboard: bool,
+) -> Result<(), String> {
+    Err("Auto-paste chỉ hỗ trợ trên Windows.".to_string())
+}
+
+#[cfg(windows)]
+pub fn paste_into_target_preserving_clipboard(
+    hwnd: isize,
+    text: &str,
+    keep_clipboard: bool,
+) -> Result<(), String> {
+    paste::paste_into_target_preserving_clipboard(hwnd, text, keep_clipboard)
 }
 
 #[cfg(not(windows))]
@@ -200,6 +232,16 @@ pub fn wake_window_no_activate(_hwnd: isize, _pos_phys: Option<(i32, i32)>) {}
 #[cfg(windows)]
 pub fn wake_window_no_activate(hwnd: isize, pos_phys: Option<(i32, i32)>) {
     paste::wake_window_no_activate(hwnd, pos_phys);
+}
+
+#[cfg(not(windows))]
+pub fn window_rect_metrics(_hwnd: isize) -> Option<(i32, i32, i32, i32, i32)> {
+    None
+}
+
+#[cfg(windows)]
+pub fn window_rect_metrics(hwnd: isize) -> Option<(i32, i32, i32, i32, i32)> {
+    paste::window_rect_metrics(hwnd)
 }
 
 #[cfg(not(windows))]
@@ -281,3 +323,14 @@ pub fn write_secret(_name: &str, _secret: &str) -> Result<(), String> {
 pub fn write_secret(name: &str, secret: &str) -> Result<(), String> {
     secrets::write_secret(name, secret)
 }
+
+// ---------- VoiceToApp (Phần mềm B) ----------
+
+#[cfg(windows)]
+pub use voice::{
+    arrange_b_window, display_friendly_name, display_signature, format_hotkey_human,
+    import_voicetoapp_inis, list_b_windows, parse_hotkey_packed, run_calib_capture,
+    start_voice_on_b, stop_and_fetch_from_b, ImportedAppIni, ImportedVoiceIniData,
+    VoiceFetchError, WinVoiceApp, WinVoiceCalibResult, WinVoiceCalibTarget, WinVoiceCoordLayout,
+    WinVoiceMode, WinVoiceStartRequest, WinVoiceStopRequest, WinVoiceWindow,
+};

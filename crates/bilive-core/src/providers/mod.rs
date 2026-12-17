@@ -1,18 +1,14 @@
 pub mod deepl;
 pub mod gemini;
-pub mod google_web;
+pub mod google_translate;
 pub mod ollama;
 pub mod openai;
 
 use crate::config::{AppConfig, ProviderKind};
 use crate::engine::TranslationProvider;
-use google_web::GoogleWebBridge;
 use std::sync::Arc;
 
-pub fn build_provider(
-    cfg: &AppConfig,
-    web_bridge: &Arc<GoogleWebBridge>,
-) -> Arc<dyn TranslationProvider> {
+pub fn build_provider(cfg: &AppConfig) -> Arc<dyn TranslationProvider> {
     let profile = cfg.active_profile();
     match cfg.active_provider {
         ProviderKind::GeminiByok => Arc::new(gemini::GeminiProvider::new(
@@ -54,8 +50,8 @@ pub fn build_provider(
                 profile.model.clone()
             },
         )),
-        ProviderKind::GoogleTranslateWeb => {
-            Arc::new(google_web::GoogleWebProvider::new(web_bridge.clone()))
-        }
+        ProviderKind::GoogleTranslate => Arc::new(google_translate::GoogleTranslateProvider::new(
+            profile.endpoint.clone(),
+        )),
     }
 }

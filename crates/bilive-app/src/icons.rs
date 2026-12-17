@@ -63,7 +63,7 @@ impl AppIcons {
 
     pub fn for_provider(&self, kind: ProviderKind, endpoint: &str) -> ProviderBadge {
         match kind {
-            ProviderKind::GoogleTranslateWeb => ProviderBadge {
+            ProviderKind::GoogleTranslate => ProviderBadge {
                 texture_id: self.google_translate.id(),
                 tint_override: None,
                 monochrome: false,

@@ -1,21 +1,24 @@
 use std::ffi::c_void;
 use std::ptr::copy_nonoverlapping;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
+    SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     VIRTUAL_KEY, VK_A, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, GA_ROOT, HWND_BOTTOM,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, WM_CLOSE,
+    BringWindowToTop, GetAncestor, GetClientRect, GetForegroundWindow, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, PostMessageW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, GA_ROOT, HWND_BOTTOM, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WM_CLOSE,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -97,6 +100,110 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes: Vec<u8> = utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
     unsafe { write_clipboard(&[(CF_UNICODETEXT, bytes)]) }
+}
+
+/// Lưu lại toàn bộ các định dạng bộ nhớ đang có trong Clipboard để khôi phục sau.
+pub(crate) fn snapshot_clipboard() -> Vec<(u32, Vec<u8>)> {
+    unsafe {
+        if open_clipboard_with_retry().is_err() {
+            return Vec::new();
+        }
+        let mut items = Vec::new();
+        let mut fmt = EnumClipboardFormats(0);
+        while fmt != 0 {
+            // Bỏ qua các định dạng GDI handle không phải HGLOBAL (CF_BITMAP=2, CF_PALETTE=9, CF_ENHMETAFILE=14, CF_METAFILEPICT=3)
+            if !matches!(fmt, 2 | 3 | 9 | 14) {
+                if let Ok(handle) = GetClipboardData(fmt) {
+                    let hglobal = HGLOBAL(handle.0);
+                    let size = GlobalSize(hglobal);
+                    if size > 0 && size <= 32 * 1024 * 1024 {
+                        let ptr = GlobalLock(hglobal) as *const u8;
+                        if !ptr.is_null() {
+                            let slice = std::slice::from_raw_parts(ptr, size);
+                            items.push((fmt, slice.to_vec()));
+                            let _ = GlobalUnlock(hglobal);
+                        }
+                    }
+                }
+            }
+            fmt = EnumClipboardFormats(fmt);
+        }
+        let _ = CloseClipboard();
+        items
+    }
+}
+
+/// Khôi phục clipboard từ snapshot trước đó.
+pub(crate) fn restore_clipboard(items: &[(u32, Vec<u8>)]) {
+    unsafe {
+        if items.is_empty() {
+            if open_clipboard_with_retry().is_ok() {
+                let _ = EmptyClipboard();
+                let _ = CloseClipboard();
+            }
+            return;
+        }
+        let _ = write_clipboard(items);
+    }
+}
+
+/// Đọc văn bản Unicode hiện tại trong Clipboard (nếu có).
+pub(crate) fn read_clipboard_unicode_text() -> Option<String> {
+    unsafe {
+        if open_clipboard_with_retry().is_err() {
+            return None;
+        }
+        let res = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let hglobal = HGLOBAL(handle.0);
+            let size = GlobalSize(hglobal);
+            if size < 2 {
+                return None;
+            }
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let u16_len = size / 2;
+            let slice = std::slice::from_raw_parts(ptr, u16_len);
+            let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(u16_len);
+            let s = String::from_utf16_lossy(&slice[..nul_pos]);
+            let _ = GlobalUnlock(hglobal);
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+pub(crate) fn clear_clipboard_for_copy() {
+    unsafe {
+        if open_clipboard_with_retry().is_ok() {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+/// Dán văn bản vào cửa sổ đích; nếu `keep_clipboard = true` sẽ chờ 180ms rồi khôi phục clipboard gốc.
+pub fn paste_into_target_preserving_clipboard(
+    hwnd: isize,
+    text: &str,
+    keep_clipboard: bool,
+) -> Result<(), String> {
+    let saved = if keep_clipboard {
+        Some(snapshot_clipboard())
+    } else {
+        None
+    };
+    let res = paste_bilingual_text(hwnd, text);
+    if let Some(items) = saved {
+        if res.is_ok() {
+            std::thread::sleep(Duration::from_millis(180));
+        }
+        restore_clipboard(&items);
+    }
+    res
 }
 
 unsafe fn send_ctrl_combo(vk: VIRTUAL_KEY) {
@@ -231,6 +338,29 @@ pub fn hide_window_win32(hwnd: isize) {
     }
     unsafe {
         let _ = ShowWindow(HWND(hwnd as *mut c_void), SW_HIDE);
+    }
+}
+
+/// Returns `(win_left, win_top, win_right, win_bottom, frame_extra_h_phys)` in physical pixels.
+pub fn window_rect_metrics(hwnd: isize) -> Option<(i32, i32, i32, i32, i32)> {
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let h = HWND(hwnd as *mut c_void);
+        let mut wr = RECT::default();
+        let mut cr = RECT::default();
+        if GetWindowRect(h, &mut wr).is_err() || GetClientRect(h, &mut cr).is_err() {
+            return None;
+        }
+        let outer_h = (wr.bottom - wr.top).max(0);
+        let client_h = (cr.bottom - cr.top).max(0);
+        let frame_extra_h = if client_h > 0 && outer_h >= client_h {
+            outer_h - client_h
+        } else {
+            0
+        };
+        Some((wr.left, wr.top, wr.right, wr.bottom, frame_extra_h))
     }
 }
 

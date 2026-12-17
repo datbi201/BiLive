@@ -11,7 +11,7 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
     IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_ComboBoxControlTypeId,
     UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_GroupControlTypeId, UIA_IsTextPatternAvailablePropertyId,
+    UIA_GroupControlTypeId, UIA_IsReadOnlyAttributeId, UIA_IsTextPatternAvailablePropertyId,
     UIA_IsValuePatternAvailablePropertyId, UIA_PaneControlTypeId, UIA_TextControlTypeId,
     UIA_TextPatternId, UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId, UIA_CONTROLTYPE_ID,
     UIA_PROPERTY_ID,
@@ -392,6 +392,45 @@ unsafe fn read_element_or_ancestor_text(
     None
 }
 
+unsafe fn text_pattern_is_readonly(el: &IUIAutomationElement) -> Option<bool> {
+    let unk = el.GetCurrentPattern(UIA_TextPatternId).ok()?;
+    let tp = unk.cast::<IUIAutomationTextPattern>().ok()?;
+    let range = tp.DocumentRange().ok()?;
+    let val = range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok()?;
+    bool::try_from(&val).ok()
+}
+
+/// Kiểm tra phần tử đang focus có phải ô nhập chữ ghi được hay không.
+pub(crate) unsafe fn is_focused_editable(uia: &IUIAutomation) -> bool {
+    let Ok(focused) = uia.GetFocusedElement() else {
+        return false;
+    };
+    let Some(info) = probe_element(&focused) else {
+        return false;
+    };
+    if !classify_probe(&info, 0, 0, false) {
+        return false;
+    }
+    if info.has_text && text_pattern_is_readonly(&focused) == Some(true) {
+        return false;
+    }
+    true
+}
+
+/// Đọc chữ từ phần tử đang focus (ưu tiên ValuePattern, sau đó TextPattern).
+pub(crate) unsafe fn read_focused_editable_text(uia: &IUIAutomation) -> Option<String> {
+    let focused = uia.GetFocusedElement().ok()?;
+    let info = probe_element(&focused)?;
+    if !classify_probe(&info, 0, 0, false) {
+        return None;
+    }
+    if info.has_text && text_pattern_is_readonly(&focused) == Some(true) && !info.has_value {
+        return None;
+    }
+    read_direct_element_text(uia, &focused)
+        .map(|s| s.trim_end_matches(&['\r', '\n'][..]).to_string())
+}
+
 unsafe fn try_uia_once(
     uia: &IUIAutomation,
     pt: POINT,
@@ -454,9 +493,48 @@ pub(crate) struct ActiveTargetHandle {
     pub target_hwnd: isize,
     pub anchor_pt: POINT,
     pub element: Option<IUIAutomationElement>,
+    pub anchor_bounds_el: Option<IUIAutomationElement>,
+}
+
+unsafe fn find_zalo_composer_container(
+    uia: &IUIAutomation,
+    rich_el: &IUIAutomationElement,
+) -> Option<IUIAutomationElement> {
+    let walker = uia.ControlViewWalker().ok()?;
+    let mut cur = rich_el.clone();
+    for _ in 0..4 {
+        let parent = walker.GetParentElement(&cur).ok()?;
+        let aid = parent
+            .CurrentAutomationId()
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        if aid == "chat-box-input-container-id" {
+            return Some(parent);
+        }
+        cur = parent;
+    }
+    None
+}
+
+unsafe fn read_element_top(el: &IUIAutomationElement) -> Option<i32> {
+    let rc = el.CurrentBoundingRectangle().ok()?;
+    if rc.right > rc.left && rc.bottom > rc.top {
+        Some(rc.top)
+    } else {
+        None
+    }
 }
 
 impl ActiveTargetHandle {
+    pub unsafe fn current_anchor_top(&self) -> Option<i32> {
+        if let Some(container) = &self.anchor_bounds_el {
+            if let Some(top) = read_element_top(container) {
+                return Some(top);
+            }
+        }
+        self.element.as_ref().and_then(|el| read_element_top(el))
+    }
+
     pub unsafe fn read_text(&mut self, uia: &IUIAutomation) -> TargetPollOutcome {
         if self.target_hwnd == 0 || !IsWindow(HWND(self.target_hwnd as *mut std::ffi::c_void)).as_bool()
         {
@@ -591,9 +669,28 @@ pub(crate) fn inspect_input_with_handle(
             anchor_bottom,
             control_name,
             active_el,
+            anchor_bounds_el,
             initial_text,
         ) = if let Some((info, el)) = matched_info {
-            let (l, t, r, b) = match info.rect {
+            let bounds_container = if is_rich_input_info(&info) {
+                uia_opt.and_then(|uia| find_zalo_composer_container(uia, &el))
+            } else {
+                None
+            };
+            let container_rect = bounds_container
+                .as_ref()
+                .and_then(|c| c.CurrentBoundingRectangle().ok());
+            let effective_rect = match (container_rect, info.rect) {
+                (Some(cr), Some(ir)) if cr.right > cr.left && cr.bottom > cr.top => Some(RECT {
+                    left: ir.left,
+                    top: cr.top.min(ir.top),
+                    right: ir.right,
+                    bottom: cr.bottom.max(ir.bottom),
+                }),
+                (Some(cr), None) if cr.right > cr.left && cr.bottom > cr.top => Some(cr),
+                _ => info.rect,
+            };
+            let (l, t, r, b) = match effective_rect {
                 Some(rc) if rc.right > rc.left && rc.bottom > rc.top => {
                     (rc.left, rc.top, rc.right, rc.bottom)
                 }
@@ -616,7 +713,7 @@ pub(crate) fn inspect_input_with_handle(
             } else {
                 (Some(el), None)
             };
-            (l, t, r, b, label, resolved_el, initial_txt)
+            (l, t, r, b, label, resolved_el, bounds_container, initial_txt)
         } else if (caret && ibeam) || ibeam {
             // Fallback for legacy apps (caret + I-beam) or Electron apps with restricted UIA
             // when the user explicitly triggers Ctrl+Shift+Click over a text I-beam cursor.
@@ -626,6 +723,7 @@ pub(crate) fn inspect_input_with_handle(
                 x + 220,
                 y + 20,
                 "Ô nhập liệu".to_string(),
+                None,
                 None,
                 None,
             )
@@ -658,6 +756,7 @@ pub(crate) fn inspect_input_with_handle(
             target_hwnd: hwnd_val,
             anchor_pt: pt,
             element: active_el,
+            anchor_bounds_el,
         };
         Some((ctx, handle))
     }
