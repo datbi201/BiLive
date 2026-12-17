@@ -1,6 +1,6 @@
 use crate::paste::{
-    clear_clipboard_for_copy, read_clipboard_unicode_text, restore_clipboard, snapshot_clipboard,
-    wake_and_focus_window,
+    clear_clipboard_for_copy, focus_external_window, read_clipboard_unicode_text,
+    restore_clipboard, snapshot_clipboard, wake_and_focus_window, wake_window_no_activate,
 };
 use crate::uia::{is_focused_editable, read_focused_editable_text};
 use std::collections::{HashMap, HashSet};
@@ -123,7 +123,8 @@ pub struct WinVoiceStopRequest {
     pub keep_clipboard: bool,
     pub beep: bool,
     pub pinned_hwnd: isize,
-    pub return_hwnd: isize,
+    pub bilive_hwnd: isize,
+    pub target_hwnd: isize,
     pub stop_first: bool,
 }
 
@@ -925,6 +926,17 @@ fn return_to_window(return_hwnd: isize) {
     }
 }
 
+fn return_after_fetch(bilive_hwnd: isize, target_hwnd: isize) {
+    if target_hwnd != 0 {
+        focus_external_window(target_hwnd);
+        if bilive_hwnd != 0 {
+            wake_window_no_activate(bilive_hwnd, None);
+        }
+    } else if bilive_hwnd != 0 {
+        wake_and_focus_window(bilive_hwnd, None);
+    }
+}
+
 pub fn arrange_b_window(
     app: WinVoiceApp,
     pinned_hwnd: isize,
@@ -1056,7 +1068,7 @@ pub fn stop_and_fetch_from_b(req: &WinVoiceStopRequest) -> Result<String, VoiceF
         let has_cursor = GetCursorPos(&mut orig_cursor).is_ok();
 
         if !activate_b_window(win.hwnd) {
-            return_to_window(req.return_hwnd);
+            return_to_window(req.bilive_hwnd);
             return Err(VoiceFetchError {
                 message: format!(
                     "Không đưa được {} lên trên cùng. Mic vẫn bật, hãy bấm lại.",
@@ -1074,7 +1086,7 @@ pub fn stop_and_fetch_from_b(req: &WinVoiceStopRequest) -> Result<String, VoiceF
             std::thread::sleep(Duration::from_millis(FOCUS_DELAY_MS));
             if req.stop_first {
                 if !send_hotkey_str(&req.mic_key) {
-                    return_to_window(req.return_hwnd);
+                    return_to_window(req.bilive_hwnd);
                     return Err(VoiceFetchError {
                         message: format!(
                             "Phím dừng mic '{}' không hợp lệ cho {}.",
@@ -1092,9 +1104,9 @@ pub fn stop_and_fetch_from_b(req: &WinVoiceStopRequest) -> Result<String, VoiceF
                 &req.input_key,
                 req.layout.as_ref(),
                 uia.as_ref(),
-                req.return_hwnd,
+                req.bilive_hwnd,
             ) {
-                return_to_window(req.return_hwnd);
+                return_to_window(req.bilive_hwnd);
                 return Err(VoiceFetchError {
                     message: e,
                     still_recording: false,
@@ -1102,14 +1114,14 @@ pub fn stop_and_fetch_from_b(req: &WinVoiceStopRequest) -> Result<String, VoiceF
             }
         } else {
             let lay = req.layout.as_ref().ok_or_else(|| {
-                return_to_window(req.return_hwnd);
+                return_to_window(req.bilive_hwnd);
                 VoiceFetchError {
                     message: format!("Chưa cài đặt tọa độ cho {}.", req.app.label()),
                     still_recording: req.stop_first,
                 }
             })?;
             if let Err(e) = ensure_layout(win.hwnd, req.app, Some(lay), req.auto_layout) {
-                return_to_window(req.return_hwnd);
+                return_to_window(req.bilive_hwnd);
                 return Err(VoiceFetchError {
                     message: e,
                     still_recording: req.stop_first,
@@ -1118,16 +1130,16 @@ pub fn stop_and_fetch_from_b(req: &WinVoiceStopRequest) -> Result<String, VoiceF
             std::thread::sleep(Duration::from_millis(FOCUS_DELAY_MS));
             if req.stop_first {
                 let (sx, sy) = lay.stop.or(lay.mic).ok_or_else(|| {
-                    return_to_window(req.return_hwnd);
+                    return_to_window(req.bilive_hwnd);
                     VoiceFetchError {
                         message: format!("Chưa cài đặt vị trí nút Dừng/Mic cho {}.", req.app.label()),
                         still_recording: true,
                     }
                 })?;
                 if let Err(e) =
-                    click_coord_on_b(win.hwnd, &win.process_name, sx, sy, req.return_hwnd)
+                    click_coord_on_b(win.hwnd, &win.process_name, sx, sy, req.bilive_hwnd)
                 {
-                    return_to_window(req.return_hwnd);
+                    return_to_window(req.bilive_hwnd);
                     return Err(VoiceFetchError {
                         message: e,
                         still_recording: true,
@@ -1136,15 +1148,15 @@ pub fn stop_and_fetch_from_b(req: &WinVoiceStopRequest) -> Result<String, VoiceF
                 std::thread::sleep(Duration::from_millis(STOP_WAIT_MS));
             }
             let (ix, iy) = lay.input.ok_or_else(|| {
-                return_to_window(req.return_hwnd);
+                return_to_window(req.bilive_hwnd);
                 VoiceFetchError {
                     message: format!("Chưa cài đặt tọa độ Ô NHẬP CHỮ cho {}.", req.app.label()),
                     still_recording: false,
                 }
             })?;
-            if let Err(e) = click_coord_on_b(win.hwnd, &win.process_name, ix, iy, req.return_hwnd)
+            if let Err(e) = click_coord_on_b(win.hwnd, &win.process_name, ix, iy, req.bilive_hwnd)
             {
-                return_to_window(req.return_hwnd);
+                return_to_window(req.bilive_hwnd);
                 return Err(VoiceFetchError {
                     message: e,
                     still_recording: false,
@@ -1168,7 +1180,7 @@ pub fn stop_and_fetch_from_b(req: &WinVoiceStopRequest) -> Result<String, VoiceF
                 if let Some(ref clip) = saved_clip {
                     restore_clipboard(clip);
                 }
-                return_to_window(req.return_hwnd);
+                return_to_window(req.bilive_hwnd);
                 return Err(VoiceFetchError {
                     message: format!("Cửa sổ đang active không phải {}. Đã hủy.", req.app.label()),
                     still_recording: false,
@@ -1235,7 +1247,7 @@ pub fn stop_and_fetch_from_b(req: &WinVoiceStopRequest) -> Result<String, VoiceF
             if let Some(ref clip) = saved_clip {
                 restore_clipboard(clip);
             }
-            return_to_window(req.return_hwnd);
+            return_to_window(req.bilive_hwnd);
             return Err(VoiceFetchError {
                 message: format!(
                     "Không lấy được chữ từ {} (ô nhập trống hoặc chưa chuyển chữ xong).",
@@ -1249,7 +1261,7 @@ pub fn stop_and_fetch_from_b(req: &WinVoiceStopRequest) -> Result<String, VoiceF
             if let Some(ref clip) = saved_clip {
                 restore_clipboard(clip);
             }
-            return_to_window(req.return_hwnd);
+            return_to_window(req.bilive_hwnd);
             return Err(VoiceFetchError {
                 message: format!(
                     "Chữ lấy được từ {} quá dài ({} ký tự > {MAX_SAFE_CHARS}), đã hủy để tránh copy nhầm trang.",
@@ -1264,7 +1276,7 @@ pub fn stop_and_fetch_from_b(req: &WinVoiceStopRequest) -> Result<String, VoiceF
             if let Some(ref clip) = saved_clip {
                 restore_clipboard(clip);
             }
-            return_to_window(req.return_hwnd);
+            return_to_window(req.bilive_hwnd);
             return Err(VoiceFetchError {
                 message: format!(
                     "Mất focus khỏi {} trước khi xóa ô nhập. Đã hủy an toàn.",
@@ -1286,7 +1298,7 @@ pub fn stop_and_fetch_from_b(req: &WinVoiceStopRequest) -> Result<String, VoiceF
             restore_clipboard(clip);
         }
 
-        return_to_window(req.return_hwnd);
+        return_after_fetch(req.bilive_hwnd, req.target_hwnd);
         if has_cursor {
             let _ = SetCursorPos(orig_cursor.x, orig_cursor.y);
         }

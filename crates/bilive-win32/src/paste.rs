@@ -285,6 +285,13 @@ unsafe fn focus_target_hwnd(hwnd: isize) -> bool {
     true
 }
 
+/// Đưa cửa sổ đích bên ngoài lên foreground để nhận phím/dán chữ mà KHÔNG ép `HWND_TOPMOST`.
+pub fn focus_external_window(hwnd: isize) {
+    unsafe {
+        let _ = focus_target_hwnd(hwnd);
+    }
+}
+
 /// Restores a hidden or minimized HWND, positions it if requested, and brings it to foreground
 /// using `AttachThreadInput` so Windows 11 permits focus handoff from background/worker threads.
 pub fn wake_and_focus_window(hwnd: isize, pos_phys: Option<(i32, i32)>) {

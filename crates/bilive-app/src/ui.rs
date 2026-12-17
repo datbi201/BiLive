@@ -345,14 +345,14 @@ impl BiLiveApp {
         let app = self.config.voice.active_app;
         let prof = self.config.voice.active_profile().clone();
         let layout = current_coord_profile(&prof).map(|p| to_win_layout(&p));
-        let return_hwnd = if self.config.hide_vi_input {
+        let target_hwnd = if self.config.hide_vi_input {
             self.target_ctx
                 .as_ref()
                 .map(|t| t.hwnd)
                 .filter(|&h| h != 0)
-                .unwrap_or(self.bilive_hwnd)
+                .unwrap_or(0)
         } else {
-            self.bilive_hwnd
+            0
         };
         let req = WinVoiceStopRequest {
             app: to_win_app(app),
@@ -364,7 +364,8 @@ impl BiLiveApp {
             keep_clipboard: self.config.voice.keep_clipboard,
             beep: self.config.voice.beep,
             pinned_hwnd: self.voice_pinned_hwnd,
-            return_hwnd,
+            bilive_hwnd: self.bilive_hwnd,
+            target_hwnd,
             stop_first,
         };
         self.voice_state = VoiceUiState::Fetching;
@@ -433,6 +434,8 @@ impl BiLiveApp {
                         self.config.voice.keep_clipboard,
                     ) {
                         Ok(()) => {
+                            wake_window_no_activate(self.bilive_hwnd, None);
+                            ctx.request_repaint_after(Duration::from_millis(150));
                             if self.target_unreadable {
                                 self.vi_text = append_voice_text(&self.vi_text, trimmed);
                                 let mask = script_mask(&self.vi_text);
