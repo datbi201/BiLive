@@ -43,7 +43,8 @@ const FOCUS_DELAY_MS: u64 = 80;
 const BACK_DELAY_MS: u64 = 150;
 const STOP_WAIT_MS: u64 = 250;
 const POLL_MS: u64 = 120;
-const MAX_POLL: usize = 28;
+const MAX_WAIT_MS: u64 = 8000;
+const STABLE_MS: u64 = 700;
 const MAX_SAFE_CHARS: usize = 15_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1173,9 +1174,12 @@ pub fn stop_and_fetch_from_b(req: &WinVoiceStopRequest) -> Result<String, VoiceF
         };
 
         let mut text = String::new();
+        let mut last_change_at: Option<Instant> = None;
         let mut last_ctrl_c: Option<Instant> = None;
+        let poll_started = Instant::now();
+        let poll_deadline = poll_started + Duration::from_millis(MAX_WAIT_MS);
 
-        for _ in 0..MAX_POLL {
+        while Instant::now() < poll_deadline {
             if !is_window_or_owner_active(win.hwnd) {
                 if let Some(ref clip) = saved_clip {
                     restore_clipboard(clip);
@@ -1187,17 +1191,32 @@ pub fn stop_and_fetch_from_b(req: &WinVoiceStopRequest) -> Result<String, VoiceF
                 });
             }
 
+            let mut uia_read_empty = false;
             if let Some(ref u) = uia {
                 if let Some(uv) = read_focused_editable_text(u) {
                     if !uv.is_empty() {
                         if uv == text {
-                            break;
+                            if last_change_at
+                                .map(|t| t.elapsed() >= Duration::from_millis(STABLE_MS))
+                                .unwrap_or(false)
+                            {
+                                break;
+                            }
+                        } else {
+                            text = uv;
+                            last_change_at = Some(Instant::now());
                         }
-                        text = uv;
                         std::thread::sleep(Duration::from_millis(POLL_MS));
                         continue;
                     }
+                    uia_read_empty = true;
                 }
+            }
+
+            // Nếu UIA đọc được là ô đang rỗng và chưa quá 600ms, chờ thêm để không cắt ngang streaming bằng Ctrl+A.
+            if uia_read_empty && poll_started.elapsed() < Duration::from_millis(600) {
+                std::thread::sleep(Duration::from_millis(POLL_MS));
+                continue;
             }
 
             // Dự phòng Ctrl+A rồi Ctrl+Insert (tránh Ctrl+C kép kích hoạt STranslate).
@@ -1231,15 +1250,26 @@ pub fn stop_and_fetch_from_b(req: &WinVoiceStopRequest) -> Result<String, VoiceF
                     }
                 }
             }
+            // Bỏ chọn vùng bôi đen để không bị ghi đè nếu app B đang stream tiếp chữ.
+            send_single_vk(VK_END, true);
 
             let copied = read_clipboard_unicode_text()
                 .unwrap_or_default()
                 .trim_end_matches(&['\r', '\n'][..])
                 .to_string();
-            if !copied.is_empty() && copied == text {
-                break;
+            if !copied.is_empty() {
+                if copied == text {
+                    if last_change_at
+                        .map(|t| t.elapsed() >= Duration::from_millis(STABLE_MS))
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                } else {
+                    text = copied;
+                    last_change_at = Some(Instant::now());
+                }
             }
-            text = copied;
             std::thread::sleep(Duration::from_millis(POLL_MS));
         }
 

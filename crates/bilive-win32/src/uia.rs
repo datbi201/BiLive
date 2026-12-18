@@ -346,6 +346,7 @@ unsafe fn read_direct_element_text(
     let has_value = bool_prop(el, UIA_IsValuePatternAvailablePropertyId);
     let has_text = bool_prop(el, UIA_IsTextPatternAvailablePropertyId);
 
+    let mut value_was_empty = false;
     if has_value {
         if let Ok(unk) = el.GetCurrentPattern(UIA_ValuePatternId) {
             if let Ok(vp) = unk.cast::<IUIAutomationValuePattern>() {
@@ -354,6 +355,7 @@ unsafe fn read_direct_element_text(
                     if !s.is_empty() || !has_text {
                         return Some(s);
                     }
+                    value_was_empty = true;
                 }
             }
         }
@@ -364,7 +366,17 @@ unsafe fn read_direct_element_text(
             if let Ok(tp) = unk.cast::<IUIAutomationTextPattern>() {
                 if let Ok(range) = tp.DocumentRange() {
                     if let Ok(val) = range.GetText(-1) {
-                        return Some(normalize_uia_text(&val.to_string(), true));
+                        let txt = normalize_uia_text(&val.to_string(), true);
+                        // Một số ô nhập Chromium/Lexical (như "Message input" của Antigravity)
+                        // trả về chính nhãn placeholder trong TextPattern khi ValuePattern đang rỗng.
+                        if value_was_empty && !txt.is_empty() {
+                            if let Ok(el_name) = el.CurrentName() {
+                                if txt.trim() == el_name.to_string().trim() {
+                                    return Some(String::new());
+                                }
+                            }
+                        }
+                        return Some(txt);
                     }
                 }
             }
