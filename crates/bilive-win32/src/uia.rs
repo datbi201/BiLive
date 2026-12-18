@@ -56,7 +56,16 @@ unsafe fn probe_element(el: &IUIAutomationElement) -> Option<UiaProbeInfo> {
     let is_password = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
     let has_value = bool_prop(el, UIA_IsValuePatternAvailablePropertyId);
     let has_text = bool_prop(el, UIA_IsTextPatternAvailablePropertyId);
-    let is_readonly = bool_prop(el, UIA_ValueIsReadOnlyPropertyId);
+    // Một số ứng dụng như Microsoft Word (_WwG) không hỗ trợ ValuePattern (has_value=false)
+    // nhưng vẫn trả ValueIsReadOnly=true; chỉ kiểm tra thuộc tính đó khi có ValuePattern
+    // hoặc khi không có TextPattern, còn lại dựa vào TextPattern IsReadOnlyAttribute.
+    let is_readonly = if has_value {
+        bool_prop(el, UIA_ValueIsReadOnlyPropertyId)
+    } else if has_text {
+        text_pattern_is_readonly(el).unwrap_or(false)
+    } else {
+        bool_prop(el, UIA_ValueIsReadOnlyPropertyId)
+    };
     let aria_role = el
         .CurrentAriaRole()
         .map(|b| b.to_string())
@@ -800,6 +809,15 @@ mod tests {
         zalo_rich.class_name = "rich-input".to_string();
         zalo_rich.is_readonly = true;
         assert!(classify_probe(&zalo_rich, 100, 100, true));
+
+        // Microsoft Word (_WwG): ControlType.Document, has_value=false, has_text=true, writable
+        let mut word_doc = base_probe();
+        word_doc.control_type = UIA_DocumentControlTypeId;
+        word_doc.class_name = "_WwG".to_string();
+        word_doc.has_value = false;
+        word_doc.has_text = true;
+        word_doc.is_readonly = false;
+        assert!(classify_probe(&word_doc, 100, 100, true));
     }
 
     #[test]
