@@ -1,5 +1,5 @@
 ================================================================================
-                  BILIVE v0.3.2 — HƯỚNG DẪN SỬ DỤNG CHI TIẾT
+                  BILIVE v0.4.0 — HƯỚNG DẪN SỬ DỤNG CHI TIẾT
             Phần mềm hỗ trợ soạn thảo & dịch song ngữ thời gian thực
 ================================================================================
 
@@ -10,178 +10,95 @@ email (Outlook, Gmail, ...) bằng tiếng Việt, đồng thời dịch ngay sa
 ngữ theo thời gian thực và xuất bản song ngữ (hoặc chỉ bản dịch) trở lại
 đúng ô nhập liệu đó.
 
-Điểm nổi bật của BiLive v0.3.2:
-- Chỉ có 1 file BiLive.exe duy nhất, copy sang máy Windows 10/11 mới là chạy
-  được ngay, không cần cài đặt thêm phần mềm phụ trợ hay tiện ích trình duyệt.
-- Hỗ trợ dịch miễn phí bằng Google Translate (không cần API Key), hoặc dùng
-  API Key riêng (Gemini, OpenAI, Groq, OpenRouter, NVIDIA NIM, DeepL) và AI
-  chạy cục bộ trên máy (Ollama).
+Điểm mới nổi bật của BiLive v0.4.0:
+- Chỉ có 1 file BiLive.exe duy nhất (static CRT), không cần cài phụ trợ.
+- Bỏ AI chạy cục bộ (Ollama); bổ sung đầy đủ engine dịch miễn phí (Auto xoay
+  vòng 4 nhóm: Google 5 endpoint → Microsoft → Bing → Yandex).
+- Cơ chế Failover & Cooldown tự động chống lỗi HTTP 429: khi engine đang dùng
+  bị giới hạn tần suất (429), hết quota hoặc timeout, BiLive tự chuyển sang
+  engine dự phòng mà không gián đoạn công việc.
+- Bật dịch theo lô JSON-array cho Gemini & OpenAI/Compatible để giảm 4–5× số
+  request mỗi lần gõ, hạn chế chạm giới hạn 429 ngay từ gốc.
+- Có file log chẩn đoán lỗi HTTP/failover tự xoay vòng (bilive.log, tối đa
+  1 MB, KHÔNG lưu API Key hay nội dung tin nhắn).
 
 
-II. CẤU HÌNH LẦN ĐẦU & CÁCH NẠP API KEY
----------------------------------------
+II. CẤU HÌNH LẦN ĐẦU & CÁCH CHỌN ENGINE DỊCH
+--------------------------------------------
 Khi mở BiLive.exe lần đầu trên máy chưa từng cấu hình, cửa sổ "Cài đặt" sẽ
-tự động mở lên. Bạn chọn 1 trong 3 cách sau:
+tự động mở lên (mặc định là chế độ Auto miễn phí):
 
-1. Cách 1: Dùng MIỄN PHÍ qua Google Translate (nhanh nhất, không cần Key)
-   - Tại mục "Nhà cung cấp" -> bấm chọn:  Miễn phí: Google Translate
-   - Không cần nhập API Key hay Model.
-   - Ô "Endpoint": để trống (mặc định dùng translate.google.com).
-   - Bấm nút "Test dịch nhanh" để kiểm tra thử (tùy chọn).
-   - Bấm nút "Lưu & Quay lại" để bắt đầu sử dụng.
+1. Cách 1: Dùng MIỄN PHÍ — Auto hoặc chọn cứng 1 engine miễn phí
+   - "Auto (Miễn phí: Google → MS → Bing → Yandex)": khuyến nghị cho đa số
+     người dùng. Tự xoay vòng 4 nhóm miễn phí, ưu tiên Google đầu bảng. Không
+     tự tiêu quota API key trả phí.
+   - "Miễn phí: Google Translate (đa endpoint)": tự xoay vòng nội bộ 5 endpoint
+     Google miễn phí (translate_a/t gtx, dict-chrome-ex, translateHtml Chrome,
+     batchexecute RPC MkEWBc, translate_a/single POST).
+   - "Miễn phí: Microsoft Translator" (v3.0).
+   - "Miễn phí: Bing Translator" (web session + cookie).
+   - "Miễn phí: Yandex Translate" (browser video translation).
 
-2. Cách 2: Nạp API Key riêng (AI / DeepL) — Dịch tự nhiên hơn, có sửa văn phong
-   Cách nạp nhanh nhất (tự nhận diện):
-   - Dán API Key của bạn vào ô "API Key".
-   - Bấm nút "Tự nhận diện Key & Quét model".
-   - BiLive tự động phân biệt hãng theo tiền tố Key và điền sẵn Endpoint:
-     + Key bắt đầu bằng "AIza..."   -> Google Gemini (mặc định gemini-2.5-flash)
-     + Key bắt đầu bằng "sk-or-..." -> OpenRouter
-     + Key bắt đầu bằng "gsk_..."   -> Groq
-     + Key bắt đầu bằng "nvapi-..." -> NVIDIA NIM
-     + Key bắt đầu bằng "sk-..."    -> OpenAI
-     + Key có đuôi ":fx" hoặc dạng UUID (vd: xxxxxxxx-xxxx-...) -> DeepL API
-   - Ngoài ra, khi chọn "API Key: OpenAI / Compatible", bạn có thể bấm nhanh
-     các nút Preset có sẵn: OpenAI | NVIDIA NIM | OpenRouter | Groq.
-   - Tại mục "Model", có thể bấm "Kiểm tra model khả dụng" để tải danh sách
-     model rồi chọn từ menu thả xuống.
-   - Riêng DeepL: có thêm mục chọn biến thể tiếng Anh (EN-US hoặc EN-GB).
-   - Bấm "Test dịch nhanh" -> thấy báo OK là xong -> bấm "Lưu & Quay lại".
+2. Cách 2: Nạp API Key riêng (AI / DeepL) — Dịch tự nhiên hơn, có văn phong
+   - Dán API Key vào ô "API Key" rồi bấm "Tự nhận diện Key & Quét model".
+   - BiLive nhận diện tiền tố Key và điền sẵn Endpoint:
+     + "AIza..."   -> Google Gemini
+     + "sk-or-..." -> OpenRouter (OpenAI-compatible)
+     + "gsk_..."   -> Groq (OpenAI-compatible)
+     + "nvapi-..." -> NVIDIA NIM (OpenAI-compatible)
+     + "sk-..."    -> OpenAI
+     + "...:fx" hoặc UUID -> DeepL API (hỗ trợ EN-US / EN-GB)
+   - Bấm "Test dịch nhanh" -> thấy báo OK -> bấm "Lưu & Quay lại".
 
-3. Cách 3: Dùng AI Offline trên máy (Ollama)
-   - Chọn "Local: Ollama (Offline)".
-   - Endpoint mặc định: http://127.0.0.1:11434, Model mặc định: qwen2.5:3b.
-   - Bấm "Kiểm tra model khả dụng" để chọn model đã tải trong Ollama ->
-     "Test dịch nhanh" -> "Lưu & Quay lại".
+3. Cơ chế Failover & Chống lỗi 429 (trong Cài đặt):
+   - "Bật tự động chuyển đổi dự phòng (Failover)": bật sẵn mặc định.
+   - "Cho phép chuyển sang BYOK khác đã có API key": khi Gemini/OpenAI/DeepL
+     gặp lỗi, thử tiếp các BYOK khác đã nạp key trước khi rơi xuống miễn phí.
+     (Cũng áp dụng cho nút Viết lại tiếng Việt giữa Gemini và OpenAI.)
+   - "Cho phép chuyển sang chuỗi engine miễn phí": khi cần sẽ rơi xuống chuỗi
+     Google → Microsoft → Bing → Yandex.
+   - Dùng nút ↑ / ↓ để sắp xếp lại thứ tự ưu tiên theo ý muốn.
+   - Engine gặp 429 sẽ tự vào trạng thái Cooldown theo header Retry-After
+     (mặc định 60 giây). Có nút "Xóa cooldown tất cả" và "Mở file log".
 
 Bảo mật API Key:
-- API Key được mã hóa và lưu an toàn trong Windows Credential Manager
-  (mục BiLive/...), KHÔNG ghi dạng văn bản thường vào file config.toml.
+- API Key lưu an toàn trong Windows Credential Manager (mục BiLive/...),
+  KHÔNG ghi dạng văn bản thường vào file config.toml.
 
 
 III. BẢNG PHÍM NÓNG & THAO TÁC NHANH
 ------------------------------------
-1. Phím nóng toàn cục (bấm bên ngoài Windows):
-   - Ctrl + Shift + Click chuột trái vào ô nhập liệu bất kỳ (Zalo, Teams,
-     Slack, Outlook, Gmail, Word, trình duyệt...):
-     -> Mở cửa sổ BiLive ngay bên cạnh ô nhập liệu đó và gắn đầu ra vào
-        đúng ô bạn vừa click.
-
-   - Ctrl + Enter (khi đang bật chế độ "Ẩn ô Việt" và gõ trực tiếp ở ứng dụng
-     đích):
-     -> Xuất kết quả và tự động thay thế toàn bộ nội dung trong ô nhập liệu
-        của ứng dụng đích bằng bản dịch / bản song ngữ.
-
-2. Phím tắt khi đang ở trong cửa sổ BiLive:
-   - Ctrl + Enter : Xuất kết quả & tự động dán vào ô nhập liệu đã chọn trước
-                    đó (đồng thời lưu sẵn kết quả trong Clipboard để tiện dán
-                    lại nơi khác nếu cần).
-   - Esc          : Nếu đang mở Cài đặt hoặc Lịch sử -> quay về màn hình chính.
-                    Nếu đang ở màn hình chính -> ẩn BiLive xuống khay hệ thống.
-   - Ctrl + H     : Mở / đóng "Lịch sử" (lưu tối đa 200 bản dịch gần nhất).
-   - Ctrl + =     : Phóng to cỡ chữ trong 2 ô soạn thảo (hoặc Ctrl + +).
-   - Ctrl + -     : Thu nhỏ cỡ chữ trong 2 ô soạn thảo (từ 10 pt đến 32 pt).
-
-3. Thao tác với Icon ở khay hệ thống (System Tray — góc dưới bên phải):
-   - 1 Click chuột trái  : Bật / tạm tắt nhanh BiLive.
-                           (Icon có màu = Đang bật | Icon xám = Tạm tắt).
-   - Kích đúp chuột trái : Mở cửa sổ soạn thảo BiLive.
-   - Click chuột phải    : Mở menu:
-                           + Mở cửa sổ dịch (kích đúp)
-                           + Cài đặt lõi dịch...
-                           + Tạm tắt (Disable) / Kích hoạt lại (Enable)
-                           + Đặt lại kích thước cửa sổ
-                           + Thoát BiLive
+- Ctrl + Shift + Click : Mở cửa sổ BiLive cạnh ô nhập liệu bất kỳ.
+- Ctrl + Enter         : Xuất kết quả & dán/thay thế vào ô đích (giữ bản xuất
+                         trong Clipboard).
+- Esc                  : Đóng Cài đặt/Lịch sử, hoặc ẩn BiLive xuống khay.
+- Ctrl + H             : Mở / đóng Lịch sử (tối đa 200 bản dịch gần nhất).
+- Ctrl + = / Ctrl + -  : Phóng to / thu nhỏ cỡ chữ (10–32 pt).
+- Khay hệ thống        : 1 click bật/tắt | kích đúp mở | chuột phải menu.
 
 
-IV. CÁCH SỬ DỤNG HẰNG NGAY
---------------------------
-BiLive có 2 chế độ làm việc linh hoạt, bạn có thể chuyển đổi bất kỳ lúc nào:
-
-Chế độ 1: Soạn thảo 2 ô trên BiLive (Mặc định)
-  Bước 1: Mở Zalo / Teams / Gmail..., giữ Ctrl + Shift và Click chuột trái vào
-          ô nhập tin nhắn hoặc nội dung email.
-  Bước 2: Gõ tiếng Việt vào ô trên của BiLive. Sau khi ngừng gõ 500ms (chỉnh
-          được trong Cài đặt), ô dưới sẽ tự động hiện bản dịch.
-          (Có thể sửa tay trực tiếp vào ô bản dịch nếu muốn chỉnh câu chữ).
-  Bước 3: Nhấn Ctrl + Enter (hoặc bấm nút "Xuất kết quả (Ctrl+Enter)").
-          BiLive sẽ tự động dán kết quả vào đúng ô chat/email bạn đã chọn,
-          vẫn giữ bản xuất trong Clipboard, rồi ẩn cửa sổ xuống khay.
-
-  Mẹo nhỏ:
-  - Kéo thanh ngang ở giữa 2 ô để thay đổi tỉ lệ chiều cao giữa ô tiếng Việt
-    và ô bản dịch; nhấp đúp vào thanh ngăn đó để cân bằng lại 50/50.
-  - Bấm nút "Xóa" để xóa nhanh bản nháp hiện tại (nếu đã có chữ, BiLive sẽ
-    lưu lại vào Lịch sử trước khi xóa).
-
-Chế độ 2: "Ẩn ô Việt" (Gõ trực tiếp ngay trong ứng dụng đích)
-  Bước 1: Bấm nút "Ẩn ô Việt" trên thanh công cụ (hoặc tick trong Cài đặt).
-  Bước 2: Ctrl + Shift + Click vào ô nhập của Zalo / Teams / Gmail...
-          Lúc này BiLive chỉ hiện một cửa sổ gọn chứa ô "Bản dịch real-time"
-          và tự động đọc chữ khi bạn gõ trực tiếp trong ứng dụng đích.
-  Bước 3: Chọn phạm vi đọc (ở thanh tiêu đề của ô bản dịch):
-          - "Toàn bộ ô" (mặc định): dịch toàn bộ chữ đang có trong ô nhập.
-          - "Chỉ phần mới": chỉ dịch phần bạn gõ thêm từ lúc mở BiLive.
-  Bước 4: Khi hài lòng với bản dịch, bấm Ctrl + Enter ngay tại ô nhập của
-          ứng dụng đích để thay thế bằng kết quả xuất ra.
-  * Lưu ý: Nếu một số ứng dụng chặn đọc chữ tự động (UIA), BiLive sẽ báo lỗi
-    và hiện nút "Hiện lại ô tiếng Việt" để bạn quay về Chế độ 1.
+IV. CÁCH SỬ DỤNG & TÙY CHỌN CHÍNH
+---------------------------------
+- Chế độ 1 (mặc định): Soạn 2 ô tiếng Việt & bản dịch trên BiLive. Kéo thanh
+  giữa để chỉnh tỉ lệ (nhấp đúp cân bằng 50/50).
+- Chế độ 2 ("Ẩn ô Việt"): Gõ thẳng trong Zalo / Teams / Word / Gmail..., BiLive
+  đọc chữ qua UIA (Toàn bộ ô / Chỉ phần mới).
+- Nút Micro: bật/dừng ghi âm qua Phần mềm B (Agy, Claude, Gemini, GPT) rồi
+  tự động dán và dịch.
+- Nút Cây đũa thần (Viết lại tiếng Việt) & Văn phong (Thân mật / Lịch sự):
+  chỉ hoạt động với AI provider (Gemini, OpenAI / Compatible).
+- Debounce (ms): 200–2000 ms (mặc định 500 ms; khuyến nghị 800–1200 ms khi
+  dùng Gemini/OpenAI free tier).
 
 
-V. CÁC TÙY CHỌN TRÊN THANH CÔNG CỤ & CÀI ĐẶT
---------------------------------------------
-1. Ngoại ngữ dịch (10 ngôn ngữ):
-   English (EN), Chinese (ZH), Japanese (JA), Korean (KO), French (FR),
-   Spanish (ES), German (DE), Russian (RU), Portuguese (PT), Thai (TH).
-
-2. Kiểu xuất bản song ngữ (4 kiểu):
-   - Chat (dòng kẻ ---)     : Tiếng Việt -> dòng kẻ "---" -> Bản dịch
-   - Chat (xuống dòng gọn)  : Tiếng Việt -> xuống dòng -> Bản dịch
-   - Chat (cùng dòng /)     : Tiếng Việt / Bản dịch
-   - Email (tách khối)      : Nội dung gốc và bản dịch tách khối rõ ràng
-
-3. Tick "Gồm văn bản gốc":
-   - Bật (tick) : Xuất cả tiếng Việt + bản dịch (song ngữ).
-   - Tắt        : Chỉ xuất phần bản dịch.
-
-4. Nút Cây đũa thần (Viết lại tiếng Việt) & Văn phong (Thân mật / Lịch sự):
-   - Chỉ khả dụng khi dùng AI provider (Gemini, OpenAI/Compatible, Ollama).
-   - Nút Cây đũa thần giúp trau chuốt lại câu tiếng Việt cho mạch lạc, chuẩn
-     ngữ pháp trước khi dịch.
-   - Nút "Thân mật" / "Lịch sự" đổi giọng văn cho cả việc viết lại lẫn dịch.
-   - Khi dùng Google Translate hoặc DeepL, các tính năng này tự động ẩn/khóa.
-
-5. Lịch sử nhập liệu (Ctrl + H):
-   - Tự động lưu các cặp câu đã xuất hoặc xóa nháp (tối đa 200 mục).
-   - Hỗ trợ ô "Tìm kiếm" lọc nhanh theo từ khóa tiếng Việt hoặc bản dịch.
-   - Mỗi mục có các nút: "Nạp lại" (đưa lại vào khung soạn), "Copy", "Xóa".
-
-6. Tùy chọn trong Cài đặt:
-   - "Chạy cùng Windows": Tự động mở BiLive khi đăng nhập Windows.
-   - "Chạy thẳng xuống system tray": Khởi động ẩn ở khay, không bật cửa sổ.
-   - "Ẩn ô nhập tiếng Việt": Bật/tắt mặc định Chế độ 2.
-   - "Debounce (ms)": Thời gian chờ sau khi ngừng gõ mới gửi dịch (200 - 800 ms,
-     mặc định là 500 ms).
-
-
-VI. XỬ LÝ NHANH MỘT SỐ TÌNH HUỐNG THƯỜNG GẶP
---------------------------------------------
-1. Bấm Ctrl + Shift + Click không thấy cửa sổ BiLive hiện ra:
-   - Kiểm tra icon BiLive dưới khay hệ thống xem có đang sáng màu không
-     (nếu đang xám là đã tạm tắt -> click 1 cái để bật lại).
-   - Đảm bảo con trỏ chuột đặt đúng bên trong vùng có thể gõ chữ.
-   - Nếu ứng dụng đích đang chạy dưới quyền Administrator (Run as admin) mà
-     BiLive chạy quyền thường, Windows sẽ chặn hook chuột/phím giữa 2 app.
-     Khi đó hãy chạy BiLive cùng quyền hoặc mở app kia ở quyền thường.
-
-2. Gặp thông báo "Máy chủ Google Translate đang bận...":
-   - Đây là giới hạn tạm thời khi dùng dịch vụ miễn phí (thường gặp nếu dùng
-     mạng công ty/VPN chung IP nhiều người).
-   - Cách khắc phục: đợi vài giây rồi thử lại, tăng mục Debounce trong Cài đặt
-     lên 600–800 ms, hoặc chuyển sang Gemini / Groq / DeepL bằng API Key riêng.
-
-3. Nơi lưu cấu hình & lịch sử trên máy:
-   - Thư mục cấu hình: %APPDATA%\datbi201\BiLive\config\
-     (gồm config.toml và history.json; API Key nằm riêng trong Windows
-     Credential Manager).
+V. XỬ LÝ NHANH & ĐƯỜNG DẪN DỮ LIỆU
+----------------------------------
+- Nếu một engine bị giới hạn 429, BiLive tự chuyển sang engine dự phòng và
+  hiển thị rõ trên thanh trạng thái (vd: "Google Web (gtx) (dự phòng: Gemini
+  báo HTTP 429)").
+- Thư mục cấu hình & log: %APPDATA%\datbi201\BiLive\config\
+  + config.toml   : cấu hình (KHÔNG chứa API Key nếu Windows Credential Manager khả dụng)
+  + history.json  : lịch sử dịch
+  + bilive.log    : log chẩn đoán HTTP / cooldown / failover (tối đa 1 MB, xoay sang bilive.log.1)
+- Cấu hình cũ chứa "OllamaLocal" được tự động chuyển sang "Auto" khi mở.
 ================================================================================

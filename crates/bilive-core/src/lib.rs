@@ -1,8 +1,11 @@
 pub mod config;
+pub mod diag_log;
 pub mod engine;
+pub mod failover;
 pub mod formatter;
 pub mod history;
 pub mod http;
+pub mod lang;
 pub mod providers;
 
 use serde::{Deserialize, Serialize};

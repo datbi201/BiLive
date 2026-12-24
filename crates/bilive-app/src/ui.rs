@@ -12,15 +12,18 @@ use crate::voice_bridge::{
 };
 use bilive_core::config::{
     detect_provider_from_key, AppConfig, ProviderKind, VoiceAppKind, VoiceControlMode,
-    DEFAULT_EDITOR_SPLIT_RATIO, MAX_EDITOR_FONT_SIZE, MAX_EDITOR_SPLIT_RATIO,
-    MIN_EDITOR_FONT_SIZE, MIN_EDITOR_SPLIT_RATIO,
+    DEFAULT_EDITOR_SPLIT_RATIO, MAX_DEBOUNCE_MS, MAX_EDITOR_FONT_SIZE, MAX_EDITOR_SPLIT_RATIO,
+    MIN_DEBOUNCE_MS, MIN_EDITOR_FONT_SIZE, MIN_EDITOR_SPLIT_RATIO,
 };
-use bilive_core::engine::{TranslateRequest, TranslatorEngine};
+use bilive_core::diag_log;
+use bilive_core::engine::{rewrite_with_failover, TranslatorEngine};
+use bilive_core::failover::ProviderHealth;
 use bilive_core::formatter::{
     append_voice_text, compose_with_baseline, extract_new_after_baseline, format_bilingual,
     voice_paste_suffix,
 };
 use bilive_core::history::TranslationHistory;
+use bilive_core::providers::google_translate::{google_sub_label, GOOGLE_SUB_ENDPOINTS};
 use bilive_core::providers::build_provider;
 use bilive_core::{OutputMode, TargetLanguage, Tone};
 use bilive_win32::{
@@ -49,12 +52,26 @@ const MIN_COMPACT_WIN_H: f32 = 228.0;
 
 pub struct TranslationResultMsg {
     pub seq: u64,
-    pub result: Result<(String, String), String>,
+    pub result: Result<TranslationSuccess, String>,
+}
+
+pub struct TranslationSuccess {
+    pub text: String,
+    pub note: String,
+    pub used_provider: ProviderKind,
+    pub used_label: String,
+    pub fallback_reason: Option<String>,
 }
 
 pub struct RewriteResultMsg {
     pub seq: u64,
-    pub result: Result<String, String>,
+    pub result: Result<RewriteSuccess, String>,
+}
+
+pub struct RewriteSuccess {
+    pub text: String,
+    pub used_label: String,
+    pub fallback_reason: Option<String>,
 }
 
 pub struct ModelsResultMsg {
@@ -87,8 +104,12 @@ pub struct BiLiveApp {
     models_rx: Receiver<ModelsResultMsg>,
     models_tx: Sender<ModelsResultMsg>,
     runtime: tokio::runtime::Handle,
+    health: Arc<ProviderHealth>,
     engine: Arc<tokio::sync::Mutex<TranslatorEngine>>,
     bilive_hwnd: isize,
+    last_used_provider: Option<ProviderKind>,
+    last_used_label: String,
+    last_fallback_reason: Option<String>,
 
     icons: AppIcons,
     history: TranslationHistory,
@@ -184,6 +205,11 @@ impl BiLiveApp {
         let show_settings = !config.has_valid_credentials();
         let base_popup_height = config.popup_height.max(260.0);
 
+        let health = Arc::new(ProviderHealth::new());
+        let engine = Arc::new(tokio::sync::Mutex::new(TranslatorEngine::new_with_health(
+            health.clone(),
+        )));
+
         Self {
             config,
             enabled_flag,
@@ -209,8 +235,12 @@ impl BiLiveApp {
             models_rx,
             models_tx,
             runtime,
-            engine: Arc::new(tokio::sync::Mutex::new(TranslatorEngine::new())),
+            health,
+            engine,
             bilive_hwnd,
+            last_used_provider: None,
+            last_used_label: String::new(),
+            last_fallback_reason: None,
             icons,
             history,
             visible: initial_visible,
@@ -684,28 +714,37 @@ impl BiLiveApp {
         }
         self.request_seq += 1;
         let seq = self.request_seq;
-        let provider = build_provider(&self.config);
-        let provider_sig = self.config.active_signature();
+        let cfg_snapshot = self.config.clone();
         let engine = self.engine.clone();
         let tx = self.result_tx.clone();
         let lang = self.config.target_lang;
         let tone = self.config.tone;
         let repaint_ctx = ctx.clone();
 
-        self.status_text = format!("Đang dịch ({})...", provider.name());
+        self.status_text = format!("Đang dịch ({})...", cfg_snapshot.active_provider.short_label());
 
         let task = self.runtime.spawn(async move {
             let mut guard = engine.lock().await;
             let res = guard
-                .translate_incremental(&provider, &provider_sig, &input, lang, tone)
+                .translate_with_failover(&cfg_snapshot, &input, lang, tone)
                 .await
                 .map(|o| {
-                    let note = if !o.retranslated_indices.is_empty() {
+                    let base = if !o.retranslated_indices.is_empty() {
                         format!("Autocheck ✓ (cập nhật câu {:?})", o.retranslated_indices)
                     } else {
                         format!("Đã đồng bộ ✓ (cache {}/{})", o.cache_hits, o.total_segments)
                     };
-                    (o.translated, note)
+                    let note = match &o.fallback_reason {
+                        Some(reason) => format!("{base} · {} (dự phòng: {reason})", o.used_label),
+                        None => format!("{base} · {}", o.used_label),
+                    };
+                    TranslationSuccess {
+                        text: o.translated,
+                        note,
+                        used_provider: o.used_provider,
+                        used_label: o.used_label,
+                        fallback_reason: o.fallback_reason,
+                    }
                 })
                 .map_err(|e| e.to_string());
             let _ = tx.send(TranslationResultMsg { seq, result: res });
@@ -727,17 +766,25 @@ impl BiLiveApp {
         let seq = self.rewrite_seq;
         self.rewrite_in_flight = true;
 
-        let provider = build_provider(&self.config);
+        let cfg_snapshot = self.config.clone();
+        let health = self.health.clone();
         let tx = self.rewrite_tx.clone();
         let tone = self.config.tone;
         let repaint_ctx = ctx.clone();
 
-        self.status_text = format!("Đang viết lại tiếng Việt ({})...", provider.name());
+        self.status_text = format!(
+            "Đang viết lại tiếng Việt ({})...",
+            cfg_snapshot.active_provider.short_label()
+        );
 
         let task = self.runtime.spawn(async move {
-            let res = provider
-                .rewrite_vietnamese(&input, tone)
+            let res = rewrite_with_failover(&cfg_snapshot, &health, &input, tone)
                 .await
+                .map(|o| RewriteSuccess {
+                    text: o.text,
+                    used_label: o.used_label,
+                    fallback_reason: o.fallback_reason,
+                })
                 .map_err(|e| e.to_string());
             let _ = tx.send(RewriteResultMsg { seq, result: res });
             repaint_ctx.request_repaint();
@@ -746,25 +793,35 @@ impl BiLiveApp {
     }
 
     fn trigger_connection_test(&mut self, ctx: &egui::Context) {
-        let provider = build_provider(&self.config);
+        let cfg_snapshot = self.config.clone();
+        let health = self.health.clone();
+        health.reset_key(cfg_snapshot.active_provider.health_key());
         let tx = self.test_tx.clone();
         let lang = self.config.target_lang;
         let tone = self.config.tone;
         let repaint_ctx = ctx.clone();
 
-        self.test_status = format!("Đang kiểm tra {}...", provider.name());
+        self.test_status = format!(
+            "Đang kiểm tra {}...",
+            cfg_snapshot.active_provider.short_label()
+        );
 
         self.runtime.spawn(async move {
             let started = Instant::now();
-            let req = TranslateRequest {
-                text: "Xin chào".to_string(),
-                target_lang: lang,
-                tone,
-            };
-            let res = provider
-                .translate(&req)
+            let mut probe_engine = TranslatorEngine::new_with_health(health);
+            let res = probe_engine
+                .translate_with_failover(&cfg_snapshot, "Xin chào", lang, tone)
                 .await
-                .map(|out| format!("OK ({} ms): {}", started.elapsed().as_millis(), out))
+                .map(|out| {
+                    let ms = started.elapsed().as_millis();
+                    match out.fallback_reason {
+                        Some(reason) => format!(
+                            "OK qua {} ({ms} ms, dự phòng: {reason}): {}",
+                            out.used_label, out.translated
+                        ),
+                        None => format!("OK qua {} ({ms} ms): {}", out.used_label, out.translated),
+                    }
+                })
                 .map_err(|e| format!("Lỗi: {e}"));
             let _ = tx.send(res);
             repaint_ctx.request_repaint();
@@ -1269,11 +1326,14 @@ impl eframe::App for BiLiveApp {
         while let Ok(msg) = self.result_rx.try_recv() {
             if msg.seq == self.request_seq && !self.manual_override {
                 match msg.result {
-                    Ok((text, note)) => {
-                        let mask = script_mask(&text);
-                        self.translated_text = text;
+                    Ok(ok) => {
+                        let mask = script_mask(&ok.text);
+                        self.translated_text = ok.text;
                         self.add_script_fonts(ctx, mask);
-                        self.status_text = note;
+                        self.status_text = ok.note;
+                        self.last_used_provider = Some(ok.used_provider);
+                        self.last_used_label = ok.used_label;
+                        self.last_fallback_reason = ok.fallback_reason;
                     }
                     Err(err) => {
                         self.status_text = format!("Lỗi: {err}");
@@ -1286,12 +1346,17 @@ impl eframe::App for BiLiveApp {
                 self.rewrite_in_flight = false;
                 self.rewrite_task = None;
                 match msg.result {
-                    Ok(rewritten) => {
+                    Ok(ok) => {
+                        let rewritten = ok.text;
                         let mask = script_mask(&rewritten);
                         self.add_script_fonts(ctx, mask);
                         self.vi_text = rewritten.clone();
                         self.manual_override = false;
                         self.dirty_since = None;
+                        let suffix = match &ok.fallback_reason {
+                            Some(reason) => format!(" · {} (dự phòng: {reason})", ok.used_label),
+                            None => format!(" · {}", ok.used_label),
+                        };
 
                         if self.config.hide_vi_input {
                             if let Some(hwnd) =
@@ -1309,7 +1374,7 @@ impl eframe::App for BiLiveApp {
                                 match replace_target_text(hwnd, &next_full, None) {
                                     Ok(()) => {
                                         self.status_text =
-                                            "Đã viết lại & cập nhật ô đích ✓".to_string();
+                                            format!("Đã viết lại & cập nhật ô đích ✓{suffix}");
                                     }
                                     Err(e) => {
                                         self.status_text =
@@ -1317,10 +1382,10 @@ impl eframe::App for BiLiveApp {
                                     }
                                 }
                             } else {
-                                self.status_text = "Đã viết lại tiếng Việt ✓".to_string();
+                                self.status_text = format!("Đã viết lại tiếng Việt ✓{suffix}");
                             }
                         } else {
-                            self.status_text = "Đã viết lại tiếng Việt ✓".to_string();
+                            self.status_text = format!("Đã viết lại tiếng Việt ✓{suffix}");
                         }
                         self.trigger_translation(ctx);
                     }
@@ -1339,9 +1404,7 @@ impl eframe::App for BiLiveApp {
             match msg.result {
                 Ok(models) => {
                     let count = models.len();
-                    if msg.kind != ProviderKind::DeepLByok
-                        && msg.kind != ProviderKind::GoogleTranslate
-                    {
+                    if msg.kind.supports_rewrite() {
                         let profile = self.config.profiles.get_mut(msg.kind);
                         if (profile.model.trim().is_empty()
                             || !models.iter().any(|m| m == &profile.model))
@@ -1552,7 +1615,7 @@ impl eframe::App for BiLiveApp {
                     draw_rewrite_wand_icon(ui.painter(), wand_rect.shrink(3.0), wand_color);
 
                     let wand_tip = if !can_rewrite {
-                        "Không có tác dụng khi dùng Google Translate hoặc DeepL.\nChỉ khả dụng với AI provider (Gemini, OpenAI/Compatible, Ollama)."
+                        "Không có tác dụng với dịch vụ miễn phí hoặc DeepL.\nChỉ khả dụng với AI provider (Gemini, OpenAI/Compatible)."
                     } else if self.rewrite_in_flight {
                         "Đang viết lại câu tiếng Việt cho rõ ràng, mạch lạc..."
                     } else if !has_vi {
@@ -1713,9 +1776,17 @@ impl eframe::App for BiLiveApp {
                         self.show_history = false;
                     }
 
-                    // Active provider icon right next to the Settings gear icon
-                    let endpoint = self.config.active_profile().endpoint.as_str();
-                    let badge = self.icons.for_provider(self.config.active_provider, endpoint);
+                    // Active provider icon (switches to actual fallback provider when failover occurred)
+                    let display_kind = if self.config.active_provider == ProviderKind::Auto
+                        || self.last_fallback_reason.is_some()
+                    {
+                        self.last_used_provider
+                            .unwrap_or(self.config.active_provider)
+                    } else {
+                        self.config.active_provider
+                    };
+                    let endpoint = self.config.profiles.get(display_kind).endpoint.as_str();
+                    let badge = self.icons.for_provider(display_kind, endpoint);
                     let badge_img = make_image(
                         ui,
                         badge.texture_id,
@@ -1724,11 +1795,21 @@ impl eframe::App for BiLiveApp {
                         badge.tint_override,
                     )
                     .sense(egui::Sense::click());
-                    let icon_resp = ui.add(badge_img).on_hover_text(format!(
-                        "Đang dùng: {} ({})\nBấm để mở Cài đặt",
-                        self.config.active_provider.label(),
-                        badge.short_name
-                    ));
+                    let badge_tip = match (&self.last_fallback_reason, self.last_used_label.as_str()) {
+                        (Some(reason), lbl) if !lbl.is_empty() => format!(
+                            "Đang dịch dự phòng bằng: {lbl}\nLý do: {reason}\nCấu hình gốc: {}\nBấm để mở Cài đặt",
+                            self.config.active_provider.label()
+                        ),
+                        (_, lbl) if !lbl.is_empty() && self.config.active_provider == ProviderKind::Auto => format!(
+                            "Chế độ Auto · đang dùng: {lbl}\nBấm để mở Cài đặt"
+                        ),
+                        _ => format!(
+                            "Đang dùng: {} ({})\nBấm để mở Cài đặt",
+                            self.config.active_provider.label(),
+                            badge.short_name
+                        ),
+                    };
+                    let icon_resp = ui.add(badge_img).on_hover_text(badge_tip);
                     if icon_resp.clicked() {
                         self.show_settings = true;
                         self.show_history = false;
@@ -2407,18 +2488,36 @@ impl BiLiveApp {
                         }
                     }
 
-                    if active_kind == ProviderKind::GoogleTranslate {
+                    if active_kind == ProviderKind::Auto {
                         ui.label(
-                            egui::RichText::new("Dịch trực tiếp qua Google Translate (miễn phí, không cần API Key hay Extension).")
+                            egui::RichText::new("Tự xoay vòng 4 engine miễn phí (mặc định ưu tiên Google đầu bảng → Microsoft → Bing → Yandex). Không tiêu quota API key trả phí.")
                                 .small()
                                 .color(TEXT_MUTED),
                         );
                     }
 
-                    if !matches!(
+                    if active_kind == ProviderKind::GoogleTranslate {
+                        ui.label(
+                            egui::RichText::new("Xoay vòng nội bộ 5 endpoint Google miễn phí (gtx, chrome-ex, translateHtml, RPC MkEWBc, single POST) có cooldown độc lập khi gặp 429.")
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                    }
+
+                    if matches!(
                         active_kind,
-                        ProviderKind::DeepLByok | ProviderKind::GoogleTranslate
+                        ProviderKind::MicrosoftTranslate
+                            | ProviderKind::BingTranslate
+                            | ProviderKind::YandexTranslate
                     ) {
+                        ui.label(
+                            egui::RichText::new("Engine miễn phí không cần API key; tự động dự phòng sang engine khác khi bật Failover.")
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                    }
+
+                    if active_kind.supports_rewrite() {
                         let fetched_list = self.discovered_models.get(&active_kind).cloned();
                         ui.horizontal(|ui| {
                             ui.label("Model:");
@@ -2436,18 +2535,28 @@ impl BiLiveApp {
                         });
                     }
 
-                    ui.horizontal(|ui| {
-                        ui.label("Endpoint:");
-                        let hint = if active_kind == ProviderKind::GoogleTranslate {
-                            "Để trống = mặc định (translate.google.com)"
-                        } else {
-                            ""
-                        };
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.config.active_profile_mut().endpoint)
+                    if matches!(
+                        active_kind,
+                        ProviderKind::GoogleTranslate
+                            | ProviderKind::GeminiByok
+                            | ProviderKind::OpenAiByok
+                            | ProviderKind::DeepLByok
+                    ) {
+                        ui.horizontal(|ui| {
+                            ui.label("Endpoint:");
+                            let hint = if active_kind == ProviderKind::GoogleTranslate {
+                                "Để trống = xoay vòng 5 endpoint mặc định"
+                            } else {
+                                ""
+                            };
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.config.active_profile_mut().endpoint,
+                                )
                                 .hint_text(hint),
-                        );
-                    });
+                            );
+                        });
+                    }
 
                     if active_kind == ProviderKind::OpenAiByok {
                         ui.horizontal_wrapped(|ui| {
@@ -2499,6 +2608,212 @@ impl BiLiveApp {
                                     );
                                 });
                         });
+                    }
+                });
+
+                ui.add_space(6.0);
+                section_card_frame().show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Failover & Chống lỗi 429")
+                            .strong()
+                            .size(12.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    let mut fo_changed = false;
+                    if ui
+                        .checkbox(
+                            &mut self.config.failover.enabled,
+                            "Bật tự động chuyển đổi dự phòng (Failover)",
+                        )
+                        .changed()
+                    {
+                        fo_changed = true;
+                    }
+                    ui.add_enabled_ui(self.config.failover.enabled, |ui| {
+                        if ui
+                            .checkbox(
+                                &mut self.config.failover.to_other_byok,
+                                "Cho phép chuyển sang BYOK khác đã có API key",
+                            )
+                            .on_hover_text(
+                                "Áp dụng khi engine đang chọn là BYOK (Gemini/OpenAI/DeepL). Cũng áp dụng cho nút Viết lại tiếng Việt giữa Gemini và OpenAI/Compatible.",
+                            )
+                            .changed()
+                        {
+                            fo_changed = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.config.failover.to_free,
+                                "Cho phép chuyển sang chuỗi engine miễn phí",
+                            )
+                            .changed()
+                        {
+                            fo_changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Cooldown mặc định khi gặp 429 (giây):");
+                            if ui
+                                .add(egui::Slider::new(
+                                    &mut self.config.failover.cooldown_secs_429,
+                                    10..=300,
+                                ))
+                                .changed()
+                            {
+                                fo_changed = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new("Thứ tự ưu tiên miễn phí (Google đầu bảng mặc định):")
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                    let free_len = self.config.failover.free_priority.len();
+                    let mut free_swap: Option<(usize, usize)> = None;
+                    for idx in 0..free_len {
+                        let kind = self.config.failover.free_priority[idx];
+                        let snap = self.health.snapshot(kind.health_key());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{}. {}", idx + 1, kind.short_label()))
+                                    .small(),
+                            );
+                            let (status_lbl, status_clr) = match snap {
+                                Some(s) if s.remaining_secs > 0 => (
+                                    format!("Cooldown {}s ({})", s.remaining_secs, s.last_reason),
+                                    crate::theme::STATUS_WARN,
+                                ),
+                                _ => ("Sẵn sàng".to_string(), crate::theme::STATUS_OK),
+                            };
+                            ui.label(egui::RichText::new(status_lbl).small().color(status_clr));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(idx + 1 < free_len, egui::Button::new("↓").small())
+                                    .clicked()
+                                {
+                                    free_swap = Some((idx, idx + 1));
+                                }
+                                if ui
+                                    .add_enabled(idx > 0, egui::Button::new("↑").small())
+                                    .clicked()
+                                {
+                                    free_swap = Some((idx, idx - 1));
+                                }
+                            });
+                        });
+                    }
+                    if let Some((a, b)) = free_swap {
+                        self.config.failover.free_priority.swap(a, b);
+                        fo_changed = true;
+                    }
+
+                    // Show cooling-down Google sub-endpoints briefly if any are blocked
+                    let cooling_google: Vec<String> = GOOGLE_SUB_ENDPOINTS
+                        .iter()
+                        .filter_map(|sub| {
+                            let s = self.health.snapshot(sub)?;
+                            (s.remaining_secs > 0).then(|| {
+                                format!(
+                                    "{}: {}s ({})",
+                                    google_sub_label(sub),
+                                    s.remaining_secs,
+                                    s.last_reason
+                                )
+                            })
+                        })
+                        .collect();
+                    if !cooling_google.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Google endpoint đang cooldown: {}",
+                                cooling_google.join(" · ")
+                            ))
+                            .small()
+                            .color(crate::theme::STATUS_WARN),
+                        );
+                    }
+
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new("Thứ tự ưu tiên BYOK (dùng khi cho phép chuyển BYOK):")
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                    let byok_len = self.config.failover.byok_priority.len();
+                    let mut byok_swap: Option<(usize, usize)> = None;
+                    for idx in 0..byok_len {
+                        let kind = self.config.failover.byok_priority[idx];
+                        let has_key = self.config.has_credentials_for(kind);
+                        let snap = self.health.snapshot(kind.health_key());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{}. {}", idx + 1, kind.short_label()))
+                                    .small(),
+                            );
+                            let (status_lbl, status_clr) = if !has_key {
+                                ("Chưa có key".to_string(), TEXT_MUTED)
+                            } else if let Some(s) = snap {
+                                if s.remaining_secs > 0 {
+                                    (
+                                        format!("Cooldown {}s ({})", s.remaining_secs, s.last_reason),
+                                        crate::theme::STATUS_WARN,
+                                    )
+                                } else {
+                                    ("Sẵn sàng".to_string(), crate::theme::STATUS_OK)
+                                }
+                            } else {
+                                ("Sẵn sàng".to_string(), crate::theme::STATUS_OK)
+                            };
+                            ui.label(egui::RichText::new(status_lbl).small().color(status_clr));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(idx + 1 < byok_len, egui::Button::new("↓").small())
+                                    .clicked()
+                                {
+                                    byok_swap = Some((idx, idx + 1));
+                                }
+                                if ui
+                                    .add_enabled(idx > 0, egui::Button::new("↑").small())
+                                    .clicked()
+                                {
+                                    byok_swap = Some((idx, idx - 1));
+                                }
+                            });
+                        });
+                    }
+                    if let Some((a, b)) = byok_swap {
+                        self.config.failover.byok_priority.swap(a, b);
+                        fo_changed = true;
+                    }
+
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Xóa cooldown tất cả").clicked() {
+                            self.health.reset_all();
+                            self.test_status = "Đã xóa cooldown tất cả engine.".to_string();
+                        }
+                        if ui.small_button("Mở file log").clicked() {
+                            let lp = diag_log::log_path();
+                            if lp.exists() {
+                                let _ = std::process::Command::new("notepad.exe").arg(&lp).spawn();
+                            } else if let Some(dir) = lp.parent() {
+                                let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                            }
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Log: {}",
+                                diag_log::log_path().file_name().and_then(|n| n.to_str()).unwrap_or("bilive.log")
+                            ))
+                            .small()
+                            .color(TEXT_MUTED),
+                        );
+                    });
+
+                    if fo_changed {
+                        self.persist_config();
                     }
                 });
 
@@ -2563,8 +2878,20 @@ impl BiLiveApp {
                     }
                     ui.horizontal(|ui| {
                         ui.label("Debounce (ms):");
-                        ui.add(egui::Slider::new(&mut self.config.debounce_ms, 200..=800));
+                        ui.add(egui::Slider::new(
+                            &mut self.config.debounce_ms,
+                            MIN_DEBOUNCE_MS..=MAX_DEBOUNCE_MS,
+                        ));
                     });
+                    if self.config.active_provider.supports_rewrite()
+                        && self.config.debounce_ms < 700
+                    {
+                        ui.label(
+                            egui::RichText::new("Gợi ý: Khi dùng Gemini/OpenAI free tier, nên tăng Debounce lên 800–1200 ms để giảm nguy cơ 429.")
+                                .small()
+                                .color(crate::theme::STATUS_WARN),
+                        );
+                    }
                 });
 
                 ui.add_space(6.0);
@@ -2832,9 +3159,7 @@ impl BiLiveApp {
                 ui.add_space(6.0);
                 let active_kind = self.config.active_provider;
                 ui.horizontal_wrapped(|ui| {
-                    if active_kind != ProviderKind::GoogleTranslate
-                        && ui.button("Kiểm tra model khả dụng").clicked()
-                    {
+                    if !active_kind.is_free() && ui.button("Kiểm tra model khả dụng").clicked() {
                         self.trigger_fetch_models(ctx);
                     }
                     if active_kind.requires_api_key()
@@ -2846,6 +3171,7 @@ impl BiLiveApp {
                         self.trigger_connection_test(ctx);
                     }
                     if ui.add(primary_button("Lưu & Quay lại")).clicked() {
+                        self.health.reset_key(self.config.active_provider.health_key());
                         self.persist_config();
                         self.show_settings = false;
                         if !self.vi_text.trim().is_empty() {

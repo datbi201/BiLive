@@ -1,4 +1,9 @@
+//! Google Gemini BYOK provider with JSON-array batch translation and `ServiceError` classification.
+
 use crate::engine::{TranslateRequest, TranslationProvider};
+use crate::http::{send_classified, shared_client, FailureKind, ServiceError};
+use crate::providers::llm_batch::{build_batch_system_prompt, parse_batch_json_array};
+use crate::{TargetLanguage, Tone};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use reqwest::Client;
@@ -19,41 +24,78 @@ impl GeminiProvider {
             endpoint.trim_end_matches('/').to_string()
         };
         Self {
-            client: crate::http::shared_client(),
+            client: shared_client(),
             api_key,
             model,
             endpoint: ep,
         }
     }
-}
 
+    fn require_key(&self) -> Result<&str> {
+        let key = self.api_key.trim();
+        if key.is_empty() {
+            return Err(anyhow::Error::new(ServiceError::new(
+                FailureKind::MissingCredentials,
+                "gemini",
+                "Chưa nhập Gemini API Key trong Cài đặt động cơ dịch.",
+            )));
+        }
+        Ok(key)
+    }
 
-impl GeminiProvider {
     async fn send_generate(
         &self,
         url: &str,
         prompt: &str,
+        system_instruction: Option<&str>,
         disable_thinking: bool,
     ) -> Result<serde_json::Value> {
+        let key = self.require_key()?;
         let mut generation = json!({ "temperature": 0.2 });
         if disable_thinking {
             generation["thinkingConfig"] = json!({ "thinkingBudget": 0 });
         }
-        let body = json!({
+        let mut body = json!({
             "contents": [{ "parts": [{ "text": prompt }] }],
             "generationConfig": generation
         });
+        if let Some(sys) = system_instruction {
+            body["systemInstruction"] = json!({ "parts": [{ "text": sys }] });
+        }
         let rb = self
             .client
             .post(url)
-            .header("x-goog-api-key", self.api_key.trim())
+            .header("x-goog-api-key", key)
             .json(&body);
-        let resp = crate::http::send_with_retry(rb).await?;
+        let resp = send_classified("gemini", rb).await?;
         Ok(resp.json().await?)
+    }
+
+    async fn generate_text(&self, prompt: &str, system: Option<&str>) -> Result<String> {
+        self.require_key()?;
+        let url = format!("{}/models/{}:generateContent", self.endpoint, self.model);
+        let disable_thinking = supports_zero_thinking_budget(&self.model);
+        let mut resp = self
+            .send_generate(&url, prompt, system, disable_thinking)
+            .await;
+        if disable_thinking && is_bad_request(&resp) {
+            resp = self.send_generate(&url, prompt, system, false).await;
+        }
+        let resp = resp?;
+        let text = resp["candidates"][0]["content"]["parts"][0]["text"]
+            .as_str()
+            .ok_or_else(|| {
+                anyhow::Error::new(ServiceError::new(
+                    FailureKind::InvalidResponse,
+                    "gemini",
+                    "Phản hồi Gemini không hợp lệ.",
+                ))
+            })?;
+        Ok(text.trim().to_string())
     }
 }
 
-/// Chỉ dòng `gemini-2.5-flash*` cho phép `thinkingBudget = 0` (2.5 Pro bắt buộc > 0).
+/// Only `gemini-2.5-flash*` supports `thinkingBudget = 0` (2.5 Pro requires > 0).
 fn supports_zero_thinking_budget(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     m.starts_with("gemini-2.5-flash")
@@ -62,10 +104,8 @@ fn supports_zero_thinking_budget(model: &str) -> bool {
 fn is_bad_request(res: &Result<serde_json::Value>) -> bool {
     match res {
         Err(e) => e
-            .downcast_ref::<reqwest::Error>()
-            .and_then(|re| re.status())
-            .map(|s| s == reqwest::StatusCode::BAD_REQUEST)
-            .unwrap_or(false),
+            .downcast_ref::<ServiceError>()
+            .is_some_and(|se| se.kind == FailureKind::BadRequest),
         Ok(_) => false,
     }
 }
@@ -104,65 +144,51 @@ impl TranslationProvider for GeminiProvider {
         "Gemini (BYOK)"
     }
 
+    fn max_concurrency(&self) -> usize {
+        // Free-tier Gemini enforces strict RPM/RPS; avoid burst fan-out.
+        1
+    }
+
     async fn translate(&self, req: &TranslateRequest) -> Result<String> {
-        if self.api_key.trim().is_empty() {
-            return Err(anyhow!("Chưa nhập Gemini API Key trong Cài đặt lõi dịch."));
-        }
-        let url = format!("{}/models/{}:generateContent", self.endpoint, self.model);
         let prompt = format!(
             "Translate the following Vietnamese text into {} using a {}. Return ONLY the translated text with no quotes or explanations:\n\n{}",
             req.target_lang.prompt_name(),
             req.tone.prompt_instruction(),
             req.text
         );
-        // Gemini 2.5 Flash mặc định "suy nghĩ" trước khi trả lời -> thêm vài giây cho việc dịch.
-        // Tắt thinking (budget = 0) cho dòng 2.5 Flash; nếu API từ chối thì gửi lại không kèm.
-        let disable_thinking = supports_zero_thinking_budget(&self.model);
-        let mut resp = self.send_generate(&url, &prompt, disable_thinking).await;
-        if disable_thinking && is_bad_request(&resp) {
-            resp = self.send_generate(&url, &prompt, false).await;
-        }
-        let resp = resp?;
+        self.generate_text(&prompt, None).await
+    }
 
-        let text = resp["candidates"][0]["content"]["parts"][0]["text"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Phản hồi Gemini không hợp lệ"))?;
-        Ok(text.trim().to_string())
+    fn supports_batch(&self) -> bool {
+        true
+    }
+
+    async fn translate_batch(
+        &self,
+        texts: &[String],
+        target_lang: TargetLanguage,
+        tone: Tone,
+    ) -> Result<Vec<String>> {
+        let system = build_batch_system_prompt(target_lang, tone);
+        let payload = serde_json::to_string(texts)?;
+        let raw = self.generate_text(&payload, Some(&system)).await?;
+        parse_batch_json_array(&raw, texts.len())
     }
 
     fn supports_rewrite(&self) -> bool {
         true
     }
 
-    async fn rewrite_vietnamese(&self, text: &str, tone: crate::Tone) -> Result<String> {
-        if self.api_key.trim().is_empty() {
-            return Err(anyhow!("Chưa nhập Gemini API Key trong Cài đặt lõi dịch."));
-        }
-        let url = format!("{}/models/{}:generateContent", self.endpoint, self.model);
+    async fn rewrite_vietnamese(&self, text: &str, tone: Tone) -> Result<String> {
         let prompt = crate::engine::build_vietnamese_rewrite_prompt(text, tone);
-        let disable_thinking = supports_zero_thinking_budget(&self.model);
-        let mut resp = self.send_generate(&url, &prompt, disable_thinking).await;
-        if disable_thinking && is_bad_request(&resp) {
-            resp = self.send_generate(&url, &prompt, false).await;
-        }
-        let resp = resp?;
-        let out = resp["candidates"][0]["content"]["parts"][0]["text"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Phản hồi Gemini không hợp lệ"))?;
-        Ok(out.trim().to_string())
+        self.generate_text(&prompt, None).await
     }
 
     async fn list_models(&self) -> Result<Vec<String>> {
-        if self.api_key.trim().is_empty() {
-            return Err(anyhow!("Chưa nhập Gemini API Key để kiểm tra mô hình."));
-        }
+        let key = self.require_key()?;
         let url = format!("{}/models?pageSize=100", self.endpoint);
-        let rb = self
-            .client
-            .get(url)
-            .header("x-goog-api-key", self.api_key.trim());
-        let resp: serde_json::Value = crate::http::send_with_retry(rb).await?.json().await?;
-
+        let rb = self.client.get(url).header("x-goog-api-key", key);
+        let resp: serde_json::Value = send_classified("gemini", rb).await?.json().await?;
         let models = parse_gemini_models(&resp);
         if models.is_empty() {
             return Err(anyhow!("Không tìm thấy mô hình Gemini hỗ trợ generateContent."));
@@ -174,6 +200,8 @@ impl TranslationProvider for GeminiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn zero_thinking_budget_only_for_25_flash() {
@@ -203,5 +231,46 @@ mod tests {
         });
         let list = parse_gemini_models(&payload);
         assert_eq!(list, vec!["gemini-2.5-flash", "gemini-2.5-pro"]);
+    }
+
+    #[tokio::test]
+    async fn batches_multiple_segments_into_one_gemini_call() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains("systemInstruction"));
+            let body = json!({
+                "candidates": [{
+                    "content": { "parts": [{ "text": "```json\n[\"Hello.\", \"Thanks.\"]\n```" }] }
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let provider = GeminiProvider::new(
+            "AIzaFake".into(),
+            "gemini-2.5-flash".into(),
+            format!("http://127.0.0.1:{port}"),
+        );
+        assert_eq!(provider.max_concurrency(), 1);
+        assert!(provider.supports_batch());
+        let out = provider
+            .translate_batch(
+                &["Xin chào.".into(), "Cảm ơn.".into()],
+                TargetLanguage::English,
+                Tone::Casual,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, vec!["Hello.", "Thanks."]);
     }
 }

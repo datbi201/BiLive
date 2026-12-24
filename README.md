@@ -1,36 +1,38 @@
-# BiLive v0.3.2
+# BiLive v0.4.0
 
 <img src="crates/bilive-app/assets/icon_256.png" width="96" align="right" alt="BiLive icon">
 
 Ứng dụng Desktop Windows viết bằng Rust giúp soạn thảo văn bản song ngữ theo thời gian thực cho Chat (Zalo, Teams, Slack) và Email (Outlook, Gmail).
 
-## Tính năng
+## Tính năng mới ở v0.4.0
 
-- **Kích hoạt `Ctrl + Shift + Click`** vào ô nhập liệu (kiểm tra bằng Windows UI Automation, hỗ trợ cả Zalo PC / Electron).
-- **Nhập giọng nói bằng nút Micro (tích hợp VoiceToApp):** bấm nút **Micro** trên thanh công cụ để bật/dừng ghi âm qua Phần mềm B (`Agy / Antigravity`, `Claude`, `Gemini`, `GPT`); hỗ trợ cả chế độ phím tắt (`Ctrl+M`/`Ctrl+L`) lẫn tọa độ theo profile màn hình, tự nạp cấu hình từ `%LOCALAPPDATA%\VoiceToApp`, đọc chữ ưu tiên qua UIA, giữ nguyên clipboard gốc, dán vào ô nhập liệu rồi dịch ngay.
-- **Chế độ `Ẩn ô Việt` (mới ở v0.3):** ẩn ô nhập tiếng Việt trên BiLive, đọc và dịch real-time ngay từ văn bản bạn gõ trực tiếp trong ô nhập liệu của ứng dụng đích; có nút chuyển nhanh **Toàn bộ ô** (mặc định khi mở) và **Chỉ phần mới** (chỉ dịch phần gõ thêm từ lúc mở BiLive). Hỗ trợ viết lại tiếng Việt bằng AI (nút cây đũa thần) cập nhật ngược vào ô đích và nhấn `Ctrl + Enter` trực tiếp từ ứng dụng đích để thay thế kết quả.
-- **Icon khay hệ thống:**
-  - **1 click**: bật/tắt nhanh (icon xanh = đang bật, xám = tạm tắt).
-  - **Kích đúp**: mở cửa sổ soạn thảo.
-  - **Chuột phải**: menu Cài đặt, Đặt lại kích thước, Thoát.
-- **Khởi động:** trong Cài đặt có **Chạy cùng Windows** và **Chạy thẳng xuống system tray**.
-- **Cỡ chữ & Khung soạn thảo linh hoạt:** nút **− / +** (hoặc `Ctrl + −` / `Ctrl + =`) chỉnh cỡ chữ; chiều cao 2 ô nhập/dịch tự động mở rộng theo độ dài văn bản và có thanh kéo ở giữa để chia tỉ lệ chiều cao theo ý muốn (nhấp đúp để cân bằng 50/50).
-- **Lịch sử nhập liệu (`Ctrl+H` / nút Lịch sử):** tự động lưu cặp văn bản gốc và bản dịch vào `history.json`, hỗ trợ tìm kiếm, nạp lại vào khung soạn thảo hoặc copy nhanh.
-- **Giao diện trực quan:** nút **Cài đặt** dùng icon bánh răng; hiển thị logo hãng dịch vụ đang dùng ngay cạnh nút Cài đặt (Google Translate, Gemini, OpenAI / NVIDIA NIM / Groq / OpenRouter, DeepL, Ollama).
-- **Lõi dịch (`bilive-core`):** Google Translate (trực tiếp, không cần API key), Gemini, OpenAI/OpenAI-compatible (OpenRouter, Groq, NVIDIA NIM), DeepL, Ollama offline. Có debounce, cache theo câu, hủy yêu cầu cũ khi gõ tiếp, dịch theo lô (DeepL, Google Translate), timeout và thử lại.
-- **Xuất song ngữ `Ctrl + Enter`:** ghép tiếng Việt + bản dịch, dán vào đúng cửa sổ đích và giữ nguyên kết quả đã xuất trong Clipboard để tiện dán lại khi cần.
-  - Tick **Gồm văn bản gốc** để xuất cả tiếng Việt + bản dịch; bỏ tick để chỉ xuất bản dịch.
-- **Văn phong Thân mật / Lịch sự:** chỉ có tác dụng với Gemini, OpenAI/compatible và Ollama (gửi kèm trong prompt). Google Translate và DeepL chỉ nhận văn bản + ngôn ngữ đích nên nút này tự ẩn đi.
+- **Đa engine dịch miễn phí (bỏ Ollama local):** tham khảo từ `OverTrans-Gemini` và `F-Trans`, bổ sung chế độ **Auto** (ưu tiên Google đầu bảng) và xoay vòng qua 4 nhóm engine miễn phí không cần API key:
+  1. **Google Translate (5 endpoint nội bộ):** `translate_a/t?client=gtx` (POST) → `translate_a/t?client=dict-chrome-ex` (POST) → `translate-pa.googleapis.com/v1/translateHtml` (tự lấy & cache key) → `batchexecute` RPC (`MkEWBc`) → `translate_a/single` (POST).
+  2. **Microsoft Translator v3.0** (`X-MT-Signature` HMAC-SHA256).
+  3. **Bing Translator** (token + cookie jar, tự làm mới phiên khi 401).
+  4. **Yandex Browser Translate** (`browser.translate.yandex.net`).
+- **Failover & Circuit Breaker chống lỗi `429`:**
+  - Bật mặc định với **2 công tắc độc lập** trong Cài đặt: *Cho phép chuyển sang BYOK khác* và *Cho phép chuyển sang engine miễn phí*, kèm danh sách ưu tiên chỉnh thứ tự bằng nút `↑`/`↓`.
+  - Cooldown tự động theo header `Retry-After` (mặc định 60 giây cho HTTP 429), cooldown độc lập cho từng endpoint phụ của Google; cache tách biệt theo từng engine thực tế nên kết quả dự phòng không làm nhiễm cache engine chính.
+  - Chế độ **Auto (Miễn phí)** chỉ xoay vòng 4 engine miễn phí, không tự tiêu quota API key trả phí.
+  - Nút **Viết lại tiếng Việt** tự failover giữa `Gemini` và `OpenAI / Compatible` đã có key.
+- **Giảm gốc rễ 429 cho LLM:** bật **batch JSON-array** cho cả **Gemini** và **OpenAI / Compatible**, hạ `max_concurrency` xuống `1`, tự loại bỏ thẻ `<think>...</think>` và code fence markdown, mở rộng slider Debounce lên `200–2000 ms`.
+- **Log chẩn đoán xoay vòng (`bilive.log`):** lưu cạnh `config.toml` tại `%APPDATA%\datbi201\BiLive\config\bilive.log` (giới hạn 1 MB, xoay sang `.log.1`), chỉ ghi thời gian, provider, mã HTTP, `Retry-After` và sự kiện failover — không lưu API key hay nội dung tin nhắn.
+- **Tương thích cấu hình cũ:** file `config.toml` hoặc `history.json` từ bản cũ có `OllamaLocal` tự động chuyển sang `Auto` mà không gây lỗi.
 
-## Bảo mật
+## Tính năng cốt lõi
 
-- API key lưu trong **Windows Credential Manager** (mục `BiLive/...`), không ghi vào `config.toml`. Key của bản cũ được chuyển tự động ở lần chạy đầu.
+- **Kích hoạt `Ctrl + Shift + Click`** vào ô nhập liệu (Windows UI Automation, hỗ trợ Zalo PC / Electron / Microsoft Word `_WwG`).
+- **Nhập giọng nói bằng nút Micro (tích hợp VoiceToApp):** hỗ trợ `Agy / Antigravity`, `Claude`, `Gemini`, `GPT` theo phím tắt hoặc tọa độ từng màn hình.
+- **Chế độ `Ẩn ô Việt`:** đọc và dịch real-time trực tiếp từ ô nhập liệu ứng dụng đích (Toàn bộ ô / Chỉ phần mới), nhấn `Ctrl + Enter` để thay thế.
+- **Icon khay hệ thống:** 1 click bật/tắt, kích đúp mở cửa sổ, chuột phải mở menu.
+- **Bảo mật:** API key (`Gemini`, `OpenAI / Compatible`, `DeepL`) lưu trong **Windows Credential Manager** (`BiLive/...`), không ghi vào `config.toml`.
 
-## Build trên Windows
+## Build & Kiểm thử trên Windows
 
 ```powershell
-cargo test -p bilive-core
+cargo test --workspace
 cargo build --release -p bilive-app
 ```
 
-Icon được nhúng vào `bilive-app.exe` lúc build (cần `rc.exe` của Windows SDK, có sẵn khi cài Rust MSVC; nếu thiếu thì chỉ cảnh báo).
+Icon được nhúng vào `bilive-app.exe` lúc build (cần `rc.exe` của Windows SDK).

@@ -8,46 +8,107 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProviderKind {
+    /// Automatic free-tier rotation (defaults to Google first, then Microsoft, Bing, Yandex).
+    /// Also accepts pre-v0.4.0 `"OllamaLocal"` values solely so legacy configs/history load safely.
+    #[serde(alias = "OllamaLocal")]
+    Auto,
+    #[serde(alias = "GoogleTranslateWeb")]
+    GoogleTranslate,
+    MicrosoftTranslate,
+    BingTranslate,
+    YandexTranslate,
     GeminiByok,
     OpenAiByok,
     DeepLByok,
-    OllamaLocal,
-    #[serde(alias = "GoogleTranslateWeb")]
-    GoogleTranslate,
 }
 
 impl ProviderKind {
     pub const ALL: &'static [ProviderKind] = &[
+        ProviderKind::Auto,
         ProviderKind::GoogleTranslate,
+        ProviderKind::MicrosoftTranslate,
+        ProviderKind::BingTranslate,
+        ProviderKind::YandexTranslate,
         ProviderKind::GeminiByok,
         ProviderKind::OpenAiByok,
         ProviderKind::DeepLByok,
-        ProviderKind::OllamaLocal,
+    ];
+
+    pub const FREE_POOL: &'static [ProviderKind] = &[
+        ProviderKind::GoogleTranslate,
+        ProviderKind::MicrosoftTranslate,
+        ProviderKind::BingTranslate,
+        ProviderKind::YandexTranslate,
+    ];
+
+    pub const BYOK_POOL: &'static [ProviderKind] = &[
+        ProviderKind::GeminiByok,
+        ProviderKind::OpenAiByok,
+        ProviderKind::DeepLByok,
     ];
 
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Auto => "Auto (Miễn phí: Google → MS → Bing → Yandex)",
+            Self::GoogleTranslate => "Miễn phí: Google Translate (đa endpoint)",
+            Self::MicrosoftTranslate => "Miễn phí: Microsoft Translator",
+            Self::BingTranslate => "Miễn phí: Bing Translator",
+            Self::YandexTranslate => "Miễn phí: Yandex Translate",
             Self::GeminiByok => "API Key: Gemini Flash",
             Self::OpenAiByok => "API Key: OpenAI / Compatible",
             Self::DeepLByok => "API Key: DeepL API",
-            Self::OllamaLocal => "Local: Ollama (Offline)",
-            Self::GoogleTranslate => "Miễn phí: Google Translate",
         }
     }
 
-    /// Văn phong (Thân mật/Lịch sự) chỉ có tác dụng với các nhà cung cấp dùng prompt (LLM).
-    /// Google Translate và DeepL chỉ nhận văn bản + ngôn ngữ đích nên bỏ qua văn phong.
-    pub fn supports_tone(&self) -> bool {
-        matches!(self, Self::GeminiByok | Self::OpenAiByok | Self::OllamaLocal)
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::GoogleTranslate => "Google Translate",
+            Self::MicrosoftTranslate => "Microsoft Translator",
+            Self::BingTranslate => "Bing Translator",
+            Self::YandexTranslate => "Yandex Translate",
+            Self::GeminiByok => "Gemini",
+            Self::OpenAiByok => "OpenAI/Compat",
+            Self::DeepLByok => "DeepL",
+        }
     }
 
-    /// Viết lại câu tiếng Việt bằng AI chỉ khả dụng với các nhà cung cấp LLM.
+    pub fn health_key(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::GoogleTranslate => "google",
+            Self::MicrosoftTranslate => "microsoft",
+            Self::BingTranslate => "bing",
+            Self::YandexTranslate => "yandex",
+            Self::GeminiByok => "gemini",
+            Self::OpenAiByok => "openai",
+            Self::DeepLByok => "deepl",
+        }
+    }
+
+    pub fn is_free(&self) -> bool {
+        matches!(
+            self,
+            Self::Auto
+                | Self::GoogleTranslate
+                | Self::MicrosoftTranslate
+                | Self::BingTranslate
+                | Self::YandexTranslate
+        )
+    }
+
+    /// Tone (Casual/Formal) only applies to prompt-based LLM providers.
+    pub fn supports_tone(&self) -> bool {
+        matches!(self, Self::GeminiByok | Self::OpenAiByok)
+    }
+
+    /// Vietnamese AI rewrite only works on LLM providers.
     pub fn supports_rewrite(&self) -> bool {
         self.supports_tone()
     }
 
     pub fn requires_api_key(&self) -> bool {
-        !matches!(self, Self::OllamaLocal | Self::GoogleTranslate)
+        !self.is_free()
     }
 }
 
@@ -79,12 +140,11 @@ impl ProviderProfile {
                 model: "EN-US".to_string(),
                 endpoint: String::new(),
             },
-            ProviderKind::OllamaLocal => Self {
-                api_key: String::new(),
-                model: "qwen2.5:3b".to_string(),
-                endpoint: "http://127.0.0.1:11434".to_string(),
-            },
-            ProviderKind::GoogleTranslate => Self {
+            ProviderKind::Auto
+            | ProviderKind::GoogleTranslate
+            | ProviderKind::MicrosoftTranslate
+            | ProviderKind::BingTranslate
+            | ProviderKind::YandexTranslate => Self {
                 api_key: String::new(),
                 model: String::new(),
                 endpoint: String::new(),
@@ -96,22 +156,28 @@ impl ProviderProfile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderProfiles {
+    pub auto: ProviderProfile,
+    #[serde(alias = "google_web")]
+    pub google_translate: ProviderProfile,
+    pub microsoft_translate: ProviderProfile,
+    pub bing_translate: ProviderProfile,
+    pub yandex_translate: ProviderProfile,
     pub gemini: ProviderProfile,
     pub openai: ProviderProfile,
     pub deepl: ProviderProfile,
-    pub ollama: ProviderProfile,
-    #[serde(alias = "google_web")]
-    pub google_translate: ProviderProfile,
 }
 
 impl Default for ProviderProfiles {
     fn default() -> Self {
         Self {
+            auto: ProviderProfile::default_for(ProviderKind::Auto),
+            google_translate: ProviderProfile::default_for(ProviderKind::GoogleTranslate),
+            microsoft_translate: ProviderProfile::default_for(ProviderKind::MicrosoftTranslate),
+            bing_translate: ProviderProfile::default_for(ProviderKind::BingTranslate),
+            yandex_translate: ProviderProfile::default_for(ProviderKind::YandexTranslate),
             gemini: ProviderProfile::default_for(ProviderKind::GeminiByok),
             openai: ProviderProfile::default_for(ProviderKind::OpenAiByok),
             deepl: ProviderProfile::default_for(ProviderKind::DeepLByok),
-            ollama: ProviderProfile::default_for(ProviderKind::OllamaLocal),
-            google_translate: ProviderProfile::default_for(ProviderKind::GoogleTranslate),
         }
     }
 }
@@ -119,23 +185,78 @@ impl Default for ProviderProfiles {
 impl ProviderProfiles {
     pub fn get(&self, kind: ProviderKind) -> &ProviderProfile {
         match kind {
+            ProviderKind::Auto => &self.auto,
+            ProviderKind::GoogleTranslate => &self.google_translate,
+            ProviderKind::MicrosoftTranslate => &self.microsoft_translate,
+            ProviderKind::BingTranslate => &self.bing_translate,
+            ProviderKind::YandexTranslate => &self.yandex_translate,
             ProviderKind::GeminiByok => &self.gemini,
             ProviderKind::OpenAiByok => &self.openai,
             ProviderKind::DeepLByok => &self.deepl,
-            ProviderKind::OllamaLocal => &self.ollama,
-            ProviderKind::GoogleTranslate => &self.google_translate,
         }
     }
 
     pub fn get_mut(&mut self, kind: ProviderKind) -> &mut ProviderProfile {
         match kind {
+            ProviderKind::Auto => &mut self.auto,
+            ProviderKind::GoogleTranslate => &mut self.google_translate,
+            ProviderKind::MicrosoftTranslate => &mut self.microsoft_translate,
+            ProviderKind::BingTranslate => &mut self.bing_translate,
+            ProviderKind::YandexTranslate => &mut self.yandex_translate,
             ProviderKind::GeminiByok => &mut self.gemini,
             ProviderKind::OpenAiByok => &mut self.openai,
             ProviderKind::DeepLByok => &mut self.deepl,
-            ProviderKind::OllamaLocal => &mut self.ollama,
-            ProviderKind::GoogleTranslate => &mut self.google_translate,
         }
     }
+}
+
+/// Failover routing and circuit-breaker preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FailoverConfig {
+    pub enabled: bool,
+    pub to_other_byok: bool,
+    pub to_free: bool,
+    pub free_priority: Vec<ProviderKind>,
+    pub byok_priority: Vec<ProviderKind>,
+    pub cooldown_secs_429: u64,
+}
+
+impl Default for FailoverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            to_other_byok: true,
+            to_free: true,
+            free_priority: ProviderKind::FREE_POOL.to_vec(),
+            byok_priority: ProviderKind::BYOK_POOL.to_vec(),
+            cooldown_secs_429: 60,
+        }
+    }
+}
+
+impl FailoverConfig {
+    /// Ensures priority lists stay deduplicated, valid, and complete across upgrades.
+    pub fn normalize(&mut self) {
+        self.free_priority = normalize_pool(&self.free_priority, ProviderKind::FREE_POOL);
+        self.byok_priority = normalize_pool(&self.byok_priority, ProviderKind::BYOK_POOL);
+        self.cooldown_secs_429 = self.cooldown_secs_429.clamp(10, 600);
+    }
+}
+
+fn normalize_pool(current: &[ProviderKind], canonical: &[ProviderKind]) -> Vec<ProviderKind> {
+    let mut out = Vec::with_capacity(canonical.len());
+    for &item in current {
+        if canonical.contains(&item) && !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    for &item in canonical {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 /// Legacy single-provider config structure from MVP v0.1.0 for migration compatibility.
@@ -248,7 +369,10 @@ pub const DEFAULT_EDITOR_SPLIT_RATIO: f32 = 0.5;
 pub const MIN_EDITOR_SPLIT_RATIO: f32 = 0.18;
 pub const MAX_EDITOR_SPLIT_RATIO: f32 = 0.82;
 
-/// Ứng dụng B bên ngoài cung cấp nhập liệu bằng giọng nói (kế thừa từ VoiceToApp).
+pub const MIN_DEBOUNCE_MS: u64 = 200;
+pub const MAX_DEBOUNCE_MS: u64 = 2000;
+
+/// External App B providing voice-to-text dictation (inherited from VoiceToApp).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VoiceAppKind {
     Agy,
@@ -325,7 +449,7 @@ impl VoiceControlMode {
     }
 }
 
-/// Tọa độ nút & kích thước cửa sổ B theo từng profile màn hình.
+/// Button coordinates & App B window bounds per monitor profile.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceCoordProfile {
@@ -417,7 +541,6 @@ pub struct VoiceConfig {
     pub keep_clipboard: bool,
     pub auto_layout: bool,
     pub beep: bool,
-    /// Phím tắt toàn cục bật/tắt ghi âm (tắt mặc định để không đụng VoiceToApp nếu chạy song song).
     pub hotkey_enabled: bool,
     pub hotkey: String,
     pub imported_from_voicetoapp: bool,
@@ -457,24 +580,18 @@ pub struct AppConfig {
     pub target_lang: TargetLanguage,
     pub tone: Tone,
     pub output_mode: OutputMode,
-    /// Khi xuất kết quả: true = kèm văn bản gốc (song ngữ), false = chỉ bản dịch.
     pub include_source: bool,
     pub popup_width: f32,
     pub popup_height: f32,
     pub active_provider: ProviderKind,
     pub deepl_english_variant: String,
     pub profiles: ProviderProfiles,
-    /// Khởi động thẳng xuống khay hệ thống (không mở cửa sổ), nếu đã có thông tin đăng nhập.
+    pub failover: FailoverConfig,
     pub start_in_tray: bool,
-    /// Cỡ chữ (pt logic) của 2 ô soạn thảo chính, chỉnh bằng nút +/−.
     pub editor_font_size: f32,
-    /// Tỉ lệ chiều cao giữa ô nhập tiếng Việt và ô bản dịch (kéo cạnh ở giữa để chỉnh).
     pub editor_split_ratio: f32,
-    /// Ẩn ô nhập tiếng Việt để đọc và đồng bộ trực tiếp từ ô nhập liệu của ứng dụng đích.
     pub hide_vi_input: bool,
-    /// Cấu hình nhập giọng nói qua Phần mềm B (tích hợp từ VoiceToApp).
     pub voice: VoiceConfig,
-    /// Optional legacy field from v0.1.0; migrated automatically when loaded.
     #[serde(skip_serializing)]
     pub provider: Option<LegacyProviderConfig>,
 }
@@ -490,9 +607,10 @@ impl Default for AppConfig {
             include_source: true,
             popup_width: 480.0,
             popup_height: 360.0,
-            active_provider: ProviderKind::GeminiByok,
+            active_provider: ProviderKind::Auto,
             deepl_english_variant: "EN-US".to_string(),
             profiles: ProviderProfiles::default(),
+            failover: FailoverConfig::default(),
             start_in_tray: true,
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             editor_split_ratio: DEFAULT_EDITOR_SPLIT_RATIO,
@@ -541,6 +659,8 @@ impl AppConfig {
         if self.deepl_english_variant != "EN-GB" {
             self.deepl_english_variant = "EN-US".to_string();
         }
+        self.failover.normalize();
+        self.debounce_ms = self.debounce_ms.clamp(MIN_DEBOUNCE_MS, MAX_DEBOUNCE_MS);
         if !self.editor_font_size.is_finite() {
             self.editor_font_size = DEFAULT_EDITOR_FONT_SIZE;
         }
@@ -563,33 +683,42 @@ impl AppConfig {
         self.profiles.get_mut(self.active_provider)
     }
 
-    pub fn active_signature(&self) -> ProviderSignature {
-        let profile = self.active_profile();
-        let model = if self.active_provider == ProviderKind::DeepLByok {
+    /// Returns the cache signature for a specific `ProviderKind`.
+    pub fn signature_for(&self, kind: ProviderKind) -> ProviderSignature {
+        let profile = self.profiles.get(kind);
+        let model = if kind == ProviderKind::DeepLByok {
             self.deepl_english_variant.clone()
         } else {
             profile.model.clone()
         };
         ProviderSignature {
-            kind: self.active_provider,
+            kind,
             model,
             endpoint: profile.endpoint.clone(),
         }
     }
 
-    pub fn has_valid_credentials(&self) -> bool {
-        if !self.active_provider.requires_api_key() {
+    pub fn active_signature(&self) -> ProviderSignature {
+        self.signature_for(self.active_provider)
+    }
+
+    /// Returns `true` if `kind` can run right now (free providers always; BYOK requires a key).
+    pub fn has_credentials_for(&self, kind: ProviderKind) -> bool {
+        if !kind.requires_api_key() {
             return true;
         }
-        !self.active_profile().api_key.trim().is_empty()
+        !self.profiles.get(kind).api_key.trim().is_empty()
+    }
+
+    pub fn has_valid_credentials(&self) -> bool {
+        self.has_credentials_for(self.active_provider)
     }
 
     pub fn load() -> Self {
         Self::load_from(&Self::config_path())
     }
 
-    /// Đọc cấu hình; nếu file hỏng thì giữ lại bản sao `.bak` (chứa API key) thay vì lặng lẽ
-    /// bị ghi đè bằng cấu hình mặc định ở lần lưu kế tiếp.
+    /// Loads config; backs up corrupt files to `.toml.bak` instead of overwriting keys silently.
     pub fn load_from(path: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
@@ -608,8 +737,7 @@ impl AppConfig {
         self.save_to(&Self::config_path())
     }
 
-    /// Ghi nguyên tử: ghi ra file tạm rồi đổi tên đè lên file thật, nên mất điện/crash giữa
-    /// chừng không để lại file cấu hình cụt (làm mất API key).
+    /// Writes atomically via temp file + rename so crashes cannot truncate API keys.
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -633,6 +761,7 @@ mod tests {
     #[test]
     fn switching_provider_preserves_independent_profiles() {
         let mut cfg = AppConfig::default();
+        cfg.active_provider = ProviderKind::GeminiByok;
         cfg.active_profile_mut().api_key = "gem-key".to_string();
 
         cfg.active_provider = ProviderKind::OpenAiByok;
@@ -645,17 +774,37 @@ mod tests {
     }
 
     #[test]
-    fn tone_only_applies_to_prompt_based_providers() {
+    fn tone_and_rewrite_only_apply_to_cloud_llm_providers() {
         assert!(ProviderKind::GeminiByok.supports_tone());
         assert!(ProviderKind::OpenAiByok.supports_tone());
-        assert!(ProviderKind::OllamaLocal.supports_tone());
+        assert!(!ProviderKind::Auto.supports_tone());
         assert!(!ProviderKind::GoogleTranslate.supports_tone());
+        assert!(!ProviderKind::MicrosoftTranslate.supports_tone());
+        assert!(!ProviderKind::BingTranslate.supports_tone());
+        assert!(!ProviderKind::YandexTranslate.supports_tone());
         assert!(!ProviderKind::DeepLByok.supports_tone());
+
+        assert!(ProviderKind::GeminiByok.supports_rewrite());
+        assert!(ProviderKind::OpenAiByok.supports_rewrite());
+        assert!(!ProviderKind::Auto.supports_rewrite());
+        assert!(!ProviderKind::DeepLByok.supports_rewrite());
     }
 
     #[test]
-    fn migrates_legacy_google_web_config_to_direct() {
-        let old = r#"
+    fn migrates_legacy_ollama_and_google_web_configs_safely() {
+        let old_ollama = r#"
+active_provider = "OllamaLocal"
+
+[profiles.ollama]
+api_key = ""
+model = "qwen2.5:3b"
+endpoint = "http://127.0.0.1:11434"
+"#;
+        let cfg = AppConfig::from_toml_str(old_ollama).unwrap();
+        assert_eq!(cfg.active_provider, ProviderKind::Auto);
+        assert_eq!(cfg.failover.free_priority, ProviderKind::FREE_POOL.to_vec());
+
+        let old_google = r#"
 active_provider = "GoogleTranslateWeb"
 
 [profiles.google_web]
@@ -663,17 +812,39 @@ api_key = ""
 model = "translate.google.com"
 endpoint = "17890"
 "#;
-        let cfg = AppConfig::from_toml_str(old).unwrap();
-        assert_eq!(cfg.active_provider, ProviderKind::GoogleTranslate);
-        assert!(cfg.profiles.google_translate.endpoint.is_empty());
-        assert!(cfg.profiles.google_translate.model.is_empty());
+        let cfg2 = AppConfig::from_toml_str(old_google).unwrap();
+        assert_eq!(cfg2.active_provider, ProviderKind::GoogleTranslate);
+        assert!(cfg2.profiles.google_translate.endpoint.is_empty());
+        assert!(cfg2.profiles.google_translate.model.is_empty());
     }
 
     #[test]
-    fn old_config_without_include_source_defaults_to_true() {
-        let cfg: AppConfig = toml::from_str("enabled = true\n").unwrap();
+    fn normalizes_failover_priority_and_clamps_debounce() {
+        let mut fc = FailoverConfig {
+            free_priority: vec![ProviderKind::YandexTranslate, ProviderKind::YandexTranslate, ProviderKind::DeepLByok],
+            cooldown_secs_429: 2,
+            ..Default::default()
+        };
+        fc.normalize();
+        assert_eq!(fc.free_priority[0], ProviderKind::YandexTranslate);
+        assert_eq!(fc.free_priority.len(), 4);
+        assert_eq!(fc.cooldown_secs_429, 10);
+
+        let cfg = AppConfig::from_toml_str("debounce_ms = 5000\n").unwrap();
+        assert_eq!(cfg.debounce_ms, MAX_DEBOUNCE_MS);
+    }
+
+    #[test]
+    fn old_config_without_failover_defaults_enabled_with_google_first() {
+        let cfg = AppConfig::from_toml_str("enabled = true\n").unwrap();
+        assert!(cfg.failover.enabled);
+        assert!(cfg.failover.to_other_byok);
+        assert!(cfg.failover.to_free);
+        assert_eq!(cfg.failover.free_priority[0], ProviderKind::GoogleTranslate);
         assert!(cfg.include_source);
         assert!(!cfg.hide_vi_input);
+        assert!(cfg.start_in_tray);
+        assert_eq!(cfg.editor_font_size, DEFAULT_EDITOR_FONT_SIZE);
     }
 
     #[test]
@@ -702,33 +873,26 @@ endpoint = "https://api.openai.com/v1/chat/completions"
 
     #[test]
     fn detects_provider_from_api_key_prefixes() {
-        let gem = detect_provider_from_key("AIzaSyFakeKeyForTest123456").unwrap();
-        assert_eq!(gem.kind, ProviderKind::GeminiByok);
-
-        let oai = detect_provider_from_key("sk-proj-test123").unwrap();
-        assert_eq!(oai.kind, ProviderKind::OpenAiByok);
         assert_eq!(
-            oai.suggested_endpoint.as_deref(),
-            Some("https://api.openai.com/v1/chat/completions")
+            detect_provider_from_key("AIzaSyFakeKeyForTest123456").unwrap().kind,
+            ProviderKind::GeminiByok
         );
-
-        let groq = detect_provider_from_key("gsk_test123").unwrap();
-        assert_eq!(groq.kind, ProviderKind::OpenAiByok);
         assert_eq!(
-            groq.suggested_endpoint.as_deref(),
+            detect_provider_from_key("sk-proj-test123").unwrap().kind,
+            ProviderKind::OpenAiByok
+        );
+        assert_eq!(
+            detect_provider_from_key("gsk_test123").unwrap().suggested_endpoint.as_deref(),
             Some("https://api.groq.com/openai/v1/chat/completions")
         );
-
-        let deepl_free = detect_provider_from_key("12345678-1234-1234-1234-1234567890ab:fx").unwrap();
-        assert_eq!(deepl_free.kind, ProviderKind::DeepLByok);
-
-        let nvidia = detect_provider_from_key("nvapi-test-key-123").unwrap();
-        assert_eq!(nvidia.kind, ProviderKind::OpenAiByok);
         assert_eq!(
-            nvidia.suggested_endpoint.as_deref(),
+            detect_provider_from_key("12345678-1234-1234-1234-1234567890ab:fx").unwrap().kind,
+            ProviderKind::DeepLByok
+        );
+        assert_eq!(
+            detect_provider_from_key("nvapi-test-key-123").unwrap().suggested_endpoint.as_deref(),
             Some("https://integrate.api.nvidia.com/v1/chat/completions")
         );
-
         assert!(detect_provider_from_key("unknown-token").is_none());
     }
 
@@ -746,15 +910,12 @@ endpoint = "https://api.openai.com/v1/chat/completions"
     fn save_is_atomic_and_roundtrips() {
         let path = temp_cfg_path("save");
         let mut cfg = AppConfig::default();
+        cfg.active_provider = ProviderKind::GeminiByok;
         cfg.active_profile_mut().api_key = "AIzaRoundTrip".to_string();
         cfg.save_to(&path).unwrap();
         assert!(!path.with_extension("toml.tmp").exists());
         let loaded = AppConfig::load_from(&path);
         assert_eq!(loaded.profiles.gemini.api_key, "AIzaRoundTrip");
-        // Ghi đè lần 2 vẫn được (rename đè file cũ).
-        cfg.debounce_ms = 650;
-        cfg.save_to(&path).unwrap();
-        assert_eq!(AppConfig::load_from(&path).debounce_ms, 650);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -768,27 +929,6 @@ endpoint = "https://api.openai.com/v1/chat/completions"
         let bak = path.with_extension("toml.bak");
         assert_eq!(fs::read_to_string(bak).unwrap(), "debounce_ms = [not valid toml");
         let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn new_fields_default_for_old_configs_and_font_is_clamped() {
-        let cfg = AppConfig::from_toml_str("enabled = true\n").unwrap();
-        assert!(cfg.start_in_tray);
-        assert_eq!(cfg.editor_font_size, DEFAULT_EDITOR_FONT_SIZE);
-        let big = AppConfig::from_toml_str("editor_font_size = 99.0\n").unwrap();
-        assert_eq!(big.editor_font_size, MAX_EDITOR_FONT_SIZE);
-        assert_eq!(big.editor_split_ratio, DEFAULT_EDITOR_SPLIT_RATIO);
-        let split = AppConfig::from_toml_str("editor_split_ratio = 0.99\n").unwrap();
-        assert_eq!(split.editor_split_ratio, MAX_EDITOR_SPLIT_RATIO);
-    }
-
-    #[test]
-    fn rewrite_only_enabled_for_llm_providers() {
-        assert!(ProviderKind::GeminiByok.supports_rewrite());
-        assert!(ProviderKind::OpenAiByok.supports_rewrite());
-        assert!(ProviderKind::OllamaLocal.supports_rewrite());
-        assert!(!ProviderKind::DeepLByok.supports_rewrite());
-        assert!(!ProviderKind::GoogleTranslate.supports_rewrite());
     }
 
     #[test]

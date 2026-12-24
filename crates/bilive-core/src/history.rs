@@ -264,4 +264,24 @@ mod tests {
         assert!(path.with_extension("json.bak").exists());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
+
+    #[test]
+    fn loads_legacy_ollama_history_entry_as_auto() {
+        let legacy = r#"{
+            "next_id": 2,
+            "entries": [{
+                "id": 1,
+                "timestamp_secs": 100,
+                "time_label": "10:00",
+                "vi_text": "Xin chào",
+                "translated_text": "Hello",
+                "exported_text": "Hello",
+                "target_lang": "English",
+                "provider": "OllamaLocal"
+            }]
+        }"#;
+        let parsed: TranslationHistory = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].provider, ProviderKind::Auto);
+    }
 }

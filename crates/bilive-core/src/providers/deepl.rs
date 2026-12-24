@@ -1,9 +1,14 @@
+//! DeepL API BYOK provider with batching (up to 50 segments/call) and `ServiceError` classification.
+
 use crate::engine::{TranslateRequest, TranslationProvider};
+use crate::http::{send_classified, shared_client, FailureKind, ServiceError};
 use crate::{TargetLanguage, Tone};
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::json;
+
+const DEEPL_MAX_TEXTS_PER_REQUEST: usize = 50;
 
 pub struct DeepLProvider {
     client: Client,
@@ -29,11 +34,23 @@ impl DeepLProvider {
             "EN-US".to_string()
         };
         Self {
-            client: crate::http::shared_client(),
+            client: shared_client(),
             api_key,
             endpoint: ep,
             english_variant: variant,
         }
+    }
+
+    fn require_key(&self) -> Result<&str> {
+        let key = self.api_key.trim();
+        if key.is_empty() {
+            return Err(anyhow::Error::new(ServiceError::new(
+                FailureKind::MissingCredentials,
+                "deepl",
+                "Chưa nhập DeepL API Key trong Cài đặt động cơ dịch.",
+            )));
+        }
+        Ok(key)
     }
 
     fn resolve_target_lang(&self, lang: TargetLanguage) -> &str {
@@ -51,20 +68,13 @@ impl DeepLProvider {
         }
         format!("{trimmed}/usage")
     }
-}
 
-
-const DEEPL_MAX_TEXTS_PER_REQUEST: usize = 50;
-
-impl DeepLProvider {
     async fn translate_texts(
         &self,
         texts: &[String],
         target_lang: TargetLanguage,
     ) -> Result<Vec<String>> {
-        if self.api_key.trim().is_empty() {
-            return Err(anyhow!("Chưa nhập DeepL API Key trong Cài đặt lõi dịch."));
-        }
+        let key = self.require_key()?;
         let body = json!({
             "text": texts,
             "source_lang": "VI",
@@ -73,18 +83,26 @@ impl DeepLProvider {
         let rb = self
             .client
             .post(&self.endpoint)
-            .header("Authorization", format!("DeepL-Auth-Key {}", self.api_key.trim()))
+            .header("Authorization", format!("DeepL-Auth-Key {key}"))
             .json(&body);
-        let resp: serde_json::Value = crate::http::send_with_retry(rb).await?.json().await?;
-        let items = resp["translations"]
-            .as_array()
-            .ok_or_else(|| anyhow!("Phản hồi DeepL không hợp lệ"))?;
+        let resp: serde_json::Value = send_classified("deepl", rb).await?.json().await?;
+        let items = resp["translations"].as_array().ok_or_else(|| {
+            anyhow::Error::new(ServiceError::new(
+                FailureKind::InvalidResponse,
+                "deepl",
+                "Phản hồi DeepL không hợp lệ.",
+            ))
+        })?;
         let out: Vec<String> = items
             .iter()
             .map(|t| t["text"].as_str().unwrap_or("").trim().to_string())
             .collect();
         if out.len() != texts.len() {
-            return Err(anyhow!("DeepL trả về số câu không khớp"));
+            return Err(anyhow::Error::new(ServiceError::new(
+                FailureKind::InvalidResponse,
+                "deepl",
+                "DeepL trả về số câu không khớp.",
+            )));
         }
         Ok(out)
     }
@@ -100,16 +118,19 @@ impl TranslationProvider for DeepLProvider {
         let mut out = self
             .translate_texts(std::slice::from_ref(&req.text), req.target_lang)
             .await?;
-        out.pop()
-            .ok_or_else(|| anyhow!("Phản hồi DeepL không hợp lệ"))
+        out.pop().ok_or_else(|| {
+            anyhow::Error::new(ServiceError::new(
+                FailureKind::InvalidResponse,
+                "deepl",
+                "Phản hồi DeepL không hợp lệ.",
+            ))
+        })
     }
 
     fn supports_batch(&self) -> bool {
         true
     }
 
-    /// DeepL nhận mảng `text` (tối đa 50 phần tử/yêu cầu) và giữ nguyên thứ tự:
-    /// gộp nhiều câu vào 1 request thay vì 1 request/câu.
     async fn translate_batch(
         &self,
         texts: &[String],
@@ -124,16 +145,13 @@ impl TranslationProvider for DeepLProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<String>> {
-        if self.api_key.trim().is_empty() {
-            return Err(anyhow!("Chưa nhập DeepL API Key để kiểm tra."));
-        }
+        let key = self.require_key()?;
         let usage_url = self.derive_usage_endpoint();
         let rb = self
             .client
             .get(usage_url)
-            .header("Authorization", format!("DeepL-Auth-Key {}", self.api_key.trim()));
-        let _resp: serde_json::Value = crate::http::send_with_retry(rb).await?.json().await?;
-
+            .header("Authorization", format!("DeepL-Auth-Key {key}"));
+        let _resp: serde_json::Value = send_classified("deepl", rb).await?.json().await?;
         Ok(vec!["EN-US".to_string(), "EN-GB".to_string()])
     }
 }

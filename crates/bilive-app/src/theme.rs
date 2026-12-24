@@ -21,6 +21,7 @@ pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x47, 0x55, 0x69);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x64, 0x74, 0x8B);
 
 pub const STATUS_OK: Color32 = Color32::from_rgb(0x05, 0x96, 0x69);
+pub const STATUS_WARN: Color32 = Color32::from_rgb(0xD9, 0x77, 0x06);
 pub const STATUS_ERR: Color32 = Color32::from_rgb(0xDC, 0x26, 0x26);
 pub const STATUS_BUSY: Color32 = ACCENT;
 
@@ -115,7 +116,9 @@ pub fn primary_button(label: &str) -> egui::Button<'static> {
 }
 
 pub fn status_color(status: &str) -> Color32 {
-    if status.contains('✓') {
+    if status.contains("dự phòng") || status.contains("Cooldown") {
+        STATUS_WARN
+    } else if status.contains('✓') {
         STATUS_OK
     } else if status.starts_with("Lỗi") {
         STATUS_ERR
